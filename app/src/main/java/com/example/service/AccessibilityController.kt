@@ -46,6 +46,49 @@ object AccessibilityController {
         "launcher"
     )
 
+    private val BROWSER_PACKAGE_HINTS = listOf(
+        "chrome",
+        "browser",
+        "sbrowser",
+        "firefox",
+        "mozilla",
+        "opera",
+        "emmx",
+        "edge",
+        "duckduckgo",
+        "webview",
+        "brave",
+        "vivaldi",
+        "kiwi",
+        "yandex"
+    )
+
+    private val KNOWN_PLATFORM_BRANDS = listOf(
+        "betpawa",
+        "sportybet",
+        "betway",
+        "1xbet",
+        "22bet",
+        "melbet",
+        "paripesa",
+        "premierbet",
+        "mozzartbet",
+        "sokabet",
+        "wasafibet",
+        "pmbet",
+        "meridianbet",
+        "bangbet",
+        "odibets",
+        "betika",
+        "gsb"
+    )
+
+    fun isBrowserPackage(packageName: String?): Boolean {
+        val lower = packageName?.trim()?.lowercase().orEmpty()
+        if (lower.isBlank()) return false
+        return BROWSER_PACKAGE_HINTS.any { lower.contains(it) }
+    }
+
     fun isIgnoredSystemPackage(pkg: String?, ownPackage: String): Boolean {
         if (pkg.isNullOrBlank()) return true
         if (pkg == ownPackage) return true
@@ -194,29 +237,61 @@ object AccessibilityController {
                 !onAutoCashRow && isNumericFieldCandidate(candidate, minusStepper, plusStepper)
             }
 
-        val stakeField = selectStakeField(
+        val rawStakeField = selectStakeField(
             editableFields = editableFields,
             betButton = selectedBetButton?.target,
             minusStepper = minusStepper,
             plusStepper = plusStepper
         )
 
-        val siteUrl = detectSiteUrl(visibleNodes)
-        val gameName = detectGameName(visibleNodes)
+        val fullUrl = extractFullUrl(visibleNodes)
+        val platformHost = extractPlatformHost(fullUrl, visibleNodes, packageName)
+        val siteUrl = detectSiteUrl(visibleNodes, fullUrl, platformHost)
+        val gameName = detectGameName(visibleNodes, fullUrl)
         val (balance, currency) = detectBalanceAndCurrency(visibleNodes, selectedBetButton?.target)
-        val panelTopY = betButtons.firstOrNull()?.target?.bounds?.top ?: stakeField?.bounds?.top
+        val panelTopY = betButtons.firstOrNull()?.target?.bounds?.top ?: rawStakeField?.bounds?.top
         val phaseAnalysis = detectPhaseAndMultipliers(
             visibleNodes = visibleNodes,
             betButton = selectedBetButton?.target,
             cancelButton = cancelButton,
             panelButtonsTopY = panelTopY
         )
+        val hasCrashGameEvidence = selectedBetButton != null ||
+            cancelButton != null ||
+            minusStepper != null ||
+            plusStepper != null ||
+            phaseAnalysis.liveMultiplier != null ||
+            phaseAnalysis.ribbonMultipliers.isNotEmpty() ||
+            phaseAnalysis.phase != GamePhase.UNKNOWN
+        val stakeField = if (hasCrashGameEvidence) rawStakeField else null
         val settlementEvidence = detectAutoCashOutAndOutcome(
             visibleNodes = visibleNodes,
             panelNodes = panelNodes,
             stakeField = stakeField,
             stageFloorY = panelTopY ?: Int.MAX_VALUE
         )
+
+        val hasGameControls = packageName.isNotBlank() && (
+            selectedBetButton != null ||
+                cancelButton != null ||
+                stakeField != null ||
+                phaseAnalysis.liveMultiplier != null ||
+                phaseAnalysis.ribbonMultipliers.isNotEmpty() ||
+                phaseAnalysis.phase != GamePhase.UNKNOWN
+            )
+        val detectedGameId = detectGameId(visibleNodes, fullUrl, gameName, hasGameControls)
+        val screenType = classifyPlatformScreen(
+            packageName = packageName,
+            visibleNodes = visibleNodes,
+            hasGameWindow = hasGameControls,
+            fullUrl = fullUrl,
+            platformHost = platformHost
+        )
+        val visibleTexts = visibleNodes
+            .mapNotNull { it.target.primaryText().trim().takeIf { txt -> txt.isNotBlank() } }
+            .distinct()
+            .take(80)
+        val clickableTargets = collectClickableTargets(visibleNodes)
 
         return ScreenMap(
             timestampMs = nowMs,
@@ -243,7 +318,13 @@ object AccessibilityController {
             autoCashOutTarget = settlementEvidence.autoCashOutTarget,
             cashedOutMultiplier = settlementEvidence.cashedOutMultiplier,
             winBannerAmount = settlementEvidence.winBannerAmount,
-            conflictReason = null
+            conflictReason = null,
+            fullUrl = fullUrl,
+            platformHost = platformHost,
+            platformScreenType = screenType,
+            detectedGameId = detectedGameId,
+            visibleTexts = visibleTexts,
+            clickableTargets = clickableTargets
         )
     }
 
@@ -554,7 +635,22 @@ object AccessibilityController {
     ): Boolean {
         val txt = target.primaryText().trim()
         val idLower = target.viewId.lowercase()
+        val hintLower = target.hintText.lowercase()
+        val descLower = target.contentDescription.lowercase()
+        val txtLower = txt.lowercase()
         if (idLower.contains("cashout") || idLower.contains("autocash") || idLower.contains("auto_cash")) {
+            return false
+        }
+        val nonStakeTokens = listOf(
+            "password", "passcode", "pin", "otp", "email", "phone", "mobile",
+            "username", "user_name", "login", "signin", "search",
+            "url_bar", "omnibox", "address_bar", "location_bar"
+        )
+        if (nonStakeTokens.any { token ->
+                idLower.contains(token) || hintLower.contains(token) ||
+                    descLower.contains(token) || txtLower.contains(token)
+            }
+        ) {
             return false
         }
         if (ANY_MULTIPLIER_REGEX.containsMatchIn(txt)) {
@@ -582,25 +678,241 @@ object AccessibilityController {
         return parseNumericValue(target.primaryText()) != null || target.hintText.isNotBlank()
     }
 
-    private fun detectSiteUrl(nodes: List<ScannedNode>): String {
+    private fun extractFullUrl(nodes: List<ScannedNode>): String? {
+        val addressBarNode = nodes.firstOrNull { node ->
+            val id = node.target.viewId.lowercase()
+            (id.contains("url_bar") ||
+                id.contains("omnibox") ||
+                id.contains("address_bar") ||
+                id.contains("url_field") ||
+                id.contains("location_bar")) &&
+                node.target.primaryText().trim().isNotBlank()
+        }
+        val addressText = addressBarNode?.target?.primaryText()?.trim().orEmpty()
+        normalizeObservedUrl(addressText)?.let { return it }
+
+        val explicitHttpNode = nodes.firstOrNull { node ->
+            val raw = node.target.primaryText().trim()
+            !raw.contains(' ') && (raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true))
+        }
+        return explicitHttpNode?.target?.primaryText()?.trim()?.let { normalizeObservedUrl(it) }
+    }
+
+    private fun normalizeObservedUrl(rawText: String): String? {
+        val trimmed = rawText.trim()
+        if (trimmed.isBlank() || trimmed.contains(' ')) return null
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+        if (trimmed.contains('.') && !trimmed.endsWith('.')) {
+            val hostPart = trimmed.substringBefore('/')
+            if (hostPart.contains('.') && hostPart.length in 4..120) {
+                return "https://$trimmed"
+            }
+        }
+        return null
+    }
+
+    private fun extractPlatformHost(
+        fullUrl: String?,
+        nodes: List<ScannedNode>,
+        packageName: String
+    ): String? {
+        if (!fullUrl.isNullOrBlank()) {
+            val host = fullUrl
+                .substringAfter("://", fullUrl)
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringBefore(':')
+                .trim()
+                .lowercase()
+                .removePrefix("www.")
+            if (host.contains('.') && !host.contains(' ')) {
+                return host
+            }
+        }
+
+        val combinedText = nodes.joinToString(" ") {
+            "${it.target.primaryText()} ${it.target.viewId}"
+        }.lowercase()
+        val matchedBrand = KNOWN_PLATFORM_BRANDS.firstOrNull { brand ->
+            combinedText.contains(brand) || packageName.lowercase().contains(brand)
+        }
+        if (matchedBrand != null) return matchedBrand
+
+        if (!isBrowserPackage(packageName) && packageName.isNotBlank()) {
+            return packageName.lowercase()
+        }
+        return null
+    }
+
+    private fun detectSiteUrl(
+        nodes: List<ScannedNode>,
+        fullUrl: String? = null,
+        platformHost: String? = null
+    ): String {
         val urlNode = nodes.firstOrNull {
             val t = it.target.primaryText().lowercase()
             t.contains("betpawa") || t.contains("sportybet") || it.target.viewId.contains("url_bar")
         }
-        val text = urlNode?.target?.primaryText().orEmpty()
+        val text = fullUrl ?: urlNode?.target?.primaryText().orEmpty()
         return when {
-            text.contains("betpawa", ignoreCase = true) -> "BetPawa"
-            text.contains("sportybet", ignoreCase = true) -> "SportyBet"
-            text.isNotBlank() && text.contains(".") -> text.substringBefore("/").take(28)
+            text.contains("betpawa", ignoreCase = true) || platformHost?.contains("betpawa") == true -> "BetPawa"
+            text.contains("sportybet", ignoreCase = true) || platformHost?.contains("sportybet") == true -> "SportyBet"
+            !platformHost.isNullOrBlank() -> platformHost.take(28)
+            text.isNotBlank() && text.contains(".") -> text.substringAfter("://", text).substringBefore("/").take(28)
             else -> "BetPawa"
         }
     }
 
-    private fun detectGameName(nodes: List<ScannedNode>): String {
+    private fun detectGameName(nodes: List<ScannedNode>, fullUrl: String? = null): String {
+        val urlLower = fullUrl?.lowercase().orEmpty()
+        if (urlLower.contains("jetx")) return "JetX"
+        if (urlLower.contains("spaceman")) return "Spaceman"
+        if (urlLower.contains("aviator")) return "Aviator"
         val hasAviator = nodes.any {
             it.target.primaryText().contains("aviator", ignoreCase = true)
         }
-        return if (hasAviator) "Aviator" else "Crash Game"
+        val hasJetX = nodes.any {
+            it.target.primaryText().contains("jetx", ignoreCase = true)
+        }
+        val hasSpaceman = nodes.any {
+            it.target.primaryText().contains("spaceman", ignoreCase = true)
+        }
+        return when {
+            hasAviator -> "Aviator"
+            hasJetX -> "JetX"
+            hasSpaceman -> "Spaceman"
+            else -> "Crash Game"
+        }
+    }
+
+    private fun detectGameId(
+        nodes: List<ScannedNode>,
+        fullUrl: String?,
+        gameName: String,
+        hasGameControls: Boolean
+    ): String? {
+        val urlLower = fullUrl?.lowercase().orEmpty()
+        if (urlLower.contains("jetx")) return "jetx"
+        if (urlLower.contains("spaceman")) return "spaceman"
+        if (urlLower.contains("aviator")) return "aviator"
+        if (!hasGameControls) return null
+        val joined = nodes.joinToString(" ") { it.target.primaryText() }.lowercase()
+        return when {
+            joined.contains("jetx") || joined.contains("smartsoft") -> "jetx"
+            joined.contains("spaceman") || joined.contains("pragmatic") -> "spaceman"
+            joined.contains("aviator") || joined.contains("spribe") || joined.contains("flew away") -> "aviator"
+            gameName.equals("Aviator", ignoreCase = true) -> "aviator"
+            else -> null
+        }
+    }
+
+    private fun classifyPlatformScreen(
+        packageName: String,
+        visibleNodes: List<ScannedNode>,
+        hasGameWindow: Boolean,
+        fullUrl: String?,
+        platformHost: String?
+    ): PlatformScreenType {
+        if (hasGameWindow) return PlatformScreenType.GAME_ACTIVE
+
+        val urlLower = fullUrl?.lowercase().orEmpty()
+        val texts = visibleNodes.map { it.target.primaryText().trim().lowercase() }.filter { it.isNotBlank() }
+        val viewIds = visibleNodes.map { it.target.viewId.lowercase() }
+        val joined = texts.joinToString(" ")
+
+        val hasPasswordInput = visibleNodes.any { node ->
+            val id = node.target.viewId.lowercase()
+            val hint = node.target.hintText.lowercase()
+            val txt = node.target.primaryText().lowercase()
+            node.target.isEditable && (
+                id.contains("password") || hint.contains("password") || txt.contains("password") ||
+                    id.contains("pin") || hint.contains("enter pin")
+                )
+        }
+        val hasLobbyCards = texts.count {
+            it == "aviator" || it == "jetx" || it == "spaceman" || it == "plinko" || it == "mines" ||
+                it.contains("crash games") || it.contains("casino")
+        } >= 2 || urlLower.contains("/casino") || urlLower.contains("/games") || urlLower.contains("/crash")
+
+        val isLoginUrl = urlLower.contains("/login") || urlLower.contains("/signin") || urlLower.contains("/sign-in") || urlLower.contains("/auth")
+        val hasLoginCopy = joined.contains("session expired") ||
+            joined.contains("please log in") ||
+            joined.contains("please login") ||
+            joined.contains("log in to continue") ||
+            joined.contains("sign in to continue") ||
+            joined.contains("forgot password") ||
+            joined.contains("enter your password") ||
+            joined.contains("enter password") ||
+            joined.contains("verification code") ||
+            joined.contains("enter otp")
+        val hasLoginButton = texts.any { it == "login" || it == "log in" || it == "sign in" }
+        val hasCredentialPrompt = visibleNodes.any { node ->
+            val t = node.target.primaryText().lowercase()
+            val h = node.target.hintText.lowercase()
+            t.contains("phone number") || h.contains("phone") || t.contains("username") || h.contains("username") || t.contains("password")
+        }
+
+        if (isLoginUrl || hasPasswordInput || hasLoginCopy || (hasLoginButton && hasCredentialPrompt) || (hasLoginButton && !hasLobbyCards)) {
+            return PlatformScreenType.LOGIN_SCREEN
+        }
+
+        val hasErrorOrLoading = joined.contains("loading") ||
+            joined.contains("please wait") ||
+            joined.contains("connecting") ||
+            joined.contains("reconnecting") ||
+            joined.contains("no internet") ||
+            joined.contains("offline") ||
+            joined.contains("connection lost") ||
+            joined.contains("timed out") ||
+            joined.contains("network error") ||
+            joined.contains("maintenance") ||
+            joined.contains("unavailable") ||
+            joined.contains("something went wrong") ||
+            joined.contains("502") ||
+            joined.contains("503") ||
+            joined.contains("504") ||
+            viewIds.any { it.contains("progress") || it.contains("spinner") || it.contains("loading") }
+        if (hasErrorOrLoading) {
+            return PlatformScreenType.LOADING_OR_ERROR
+        }
+
+        if (hasLobbyCards || joined.contains("popular games") || joined.contains("all games") || joined.contains("virtuals")) {
+            return PlatformScreenType.GAME_LOBBY
+        }
+
+        val urlPath = fullUrl?.substringAfter("://", "")?.substringAfter('/', "")?.substringBefore('?').orEmpty()
+        val isHomeUrl = !fullUrl.isNullOrBlank() && (urlPath.isBlank() || urlPath == "home" || urlPath == "en" || urlPath == "sports")
+        if (isHomeUrl || texts.any { it == "home" || it == "sports" || it == "deposit" || it == "promotions" }) {
+            return PlatformScreenType.PLATFORM_HOME
+        }
+
+        return if (platformHost != null || !isBrowserPackage(packageName)) {
+            PlatformScreenType.OTHER_PLATFORM_PAGE
+        } else {
+            PlatformScreenType.UNKNOWN
+        }
+    }
+
+    private fun collectClickableTargets(visibleNodes: List<ScannedNode>): List<UiTarget> {
+        val seenKeys = mutableSetOf<String>()
+        val results = mutableListOf<UiTarget>()
+        for (node in visibleNodes) {
+            val t = node.target
+            if (!t.isVisible || !t.isEnabled || t.bounds.isEmpty) continue
+            val label = t.primaryText().trim()
+            if (!t.isClickable && label.isBlank()) continue
+            if (label.isBlank() && t.viewId.isBlank()) continue
+            if (t.bounds.width < 32 || t.bounds.height < 24) continue
+            val key = "${label.lowercase()}|${t.bounds.left},${t.bounds.top},${t.bounds.right},${t.bounds.bottom}"
+            if (seenKeys.add(key)) {
+                results += t
+                if (results.size >= 60) break
+            }
+        }
+        return results
     }
 
     private fun detectBalanceAndCurrency(

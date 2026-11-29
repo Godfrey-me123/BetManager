@@ -91,13 +91,15 @@ class ScanScheduler(
 
     /**
      * Evaluates incoming AccessibilityEvents without causing scan storms (Section 3).
-     * Content-changed events are ignored in onWindowEvent unless a context shift (package/keyboard) occurred.
+     * Content-changed events are ignored in onWindowEvent unless a context shift (package/keyboard)
+     * or an explicitly requested same-package window transition during active monitoring occurred.
      */
     suspend fun onWindowEvent(
         packageName: String?,
         isWindowStateChanged: Boolean,
         isImeVisible: Boolean,
-        preferredBetPanelBounds: RectBounds? = null
+        preferredBetPanelBounds: RectBounds? = null,
+        allowSamePackageWindowTransition: Boolean = false
     ): ScreenMap? {
         if (AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
             return null
@@ -105,8 +107,11 @@ class ScanScheduler(
 
         val packageChanged = !packageName.isNullOrBlank() && packageName != lastObservedPackage
         val keyboardClosed = lastImeState && !isImeVisible
+        val samePackageWindowShift = allowSamePackageWindowTransition &&
+            !packageName.isNullOrBlank() &&
+            (timeProvider() - lastScanAtMs) >= 250L
 
-        return if (isWindowStateChanged && (packageChanged || keyboardClosed)) {
+        return if (isWindowStateChanged && (packageChanged || keyboardClosed || samePackageWindowShift)) {
             runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds)
         } else {
             // Section 3: Ignore content-changed events and avoid continuous scanning.

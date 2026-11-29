@@ -94,6 +94,16 @@ data class DetectedHandTarget(
     val matchReason: String = "Detected under BET hand"
 )
 
+enum class PlatformScreenType {
+    UNKNOWN,
+    GAME_ACTIVE,
+    PLATFORM_HOME,
+    GAME_LOBBY,
+    OTHER_PLATFORM_PAGE,
+    LOGIN_SCREEN,
+    LOADING_OR_ERROR
+}
+
 /**
  * Snapshot of the S1/S2 screen scan stored by ScanScheduler.
  */
@@ -123,7 +133,13 @@ data class ScreenMap(
     val autoCashOutTarget: Double? = null,
     val cashedOutMultiplier: Double? = null,
     val winBannerAmount: Double? = null,
-    val conflictReason: String? = null
+    val conflictReason: String? = null,
+    val fullUrl: String? = null,
+    val platformHost: String? = null,
+    val platformScreenType: PlatformScreenType = PlatformScreenType.UNKNOWN,
+    val detectedGameId: String? = null,
+    val visibleTexts: List<String> = emptyList(),
+    val clickableTargets: List<UiTarget> = emptyList()
 ) {
     val gameWindowFound: Boolean
         get() = packageName.isNotBlank() &&

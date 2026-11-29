@@ -153,9 +153,13 @@ object GameAdapterRegistry {
     fun allAdapters(): List<GameAdapter> = specificAdapters + GenericCrashGameAdapter()
 
     fun resolveForScreenMap(map: ScreenMap): GameAdapter {
-        val hints = listOf(map.gameName, map.siteUrl)
+        map.detectedGameId?.let { id ->
+            specificAdapters.firstOrNull { it.gameId.equals(id, ignoreCase = true) }?.let { return it }
+        }
+        val hints = listOfNotNull(map.gameName, map.siteUrl, map.fullUrl)
+        val urlOrPrimary = map.fullUrl ?: map.siteUrl
         specificAdapters.firstOrNull {
-            it.detectGame(map.packageName, map.siteUrl, hints, hints)
+            it.detectGame(map.packageName, urlOrPrimary, hints, map.visibleTexts.ifEmpty { hints })
         }?.let { return it }
 
         val slugId = map.gameName.trim()

@@ -11,6 +11,7 @@ import com.example.MainActivity
 import com.example.data.engine.AutomationEngine
 import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
+import com.example.data.model.GameRecoveryState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +89,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var stateObserverJob: Job? = null
     private var trailingContentScanJob: Job? = null
+    private var lastNotifiedRecoveryKey: String? = null
 
     private lateinit var repository: BetManagerRepository
     private lateinit var engine: AutomationEngine
@@ -290,6 +292,19 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             alertVibrationEnabled = p.alertVibrationEnabled
                         )
                     )
+                    if (!exited && (ui.recoveryState.isInRecoveryFlow || ui.recoveryStatusMessage == "Game recovered")) {
+                        val notifKey = "${ui.recoveryState.name}:${ui.recoveryStatusMessage ?: ui.statusLine}"
+                        if (notifKey != lastNotifiedRecoveryKey) {
+                            lastNotifiedRecoveryKey = notifKey
+                            ScreenEarnerOverlayService.updateStatusNotification(
+                                context = this@ScreenEarnerAccessibilityService,
+                                isRunning = ui.isRunning,
+                                statusLine = ui.recoveryStatusMessage ?: ui.statusLine
+                            )
+                        }
+                    } else if (!ui.recoveryState.isInRecoveryFlow) {
+                        lastNotifiedRecoveryKey = null
+                    }
                 }
         }
     }
@@ -340,11 +355,16 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         if (isWindowStateChanged) {
             serviceScope.launch {
                 val imeVisible = AndroidAccessibilityPlatform(this@ScreenEarnerAccessibilityService).hasImeWindow()
+                val allowSamePkg = ::engine.isInitialized && (
+                    engine.state.value.isRunning ||
+                        engine.hasActiveRecoveryFlow()
+                    )
                 val scan = scheduler.onWindowEvent(
                     packageName = pkg,
                     isWindowStateChanged = true,
                     isImeVisible = imeVisible,
-                    preferredBetPanelBounds = targetBounds
+                    preferredBetPanelBounds = targetBounds,
+                    allowSamePackageWindowTransition = allowSamePkg
                 )
                 if (scan != null) {
                     engine.handleScreenEvent(scan)
@@ -353,11 +373,12 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running or clearing a bet lock
+        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running, recovering, or clearing a bet lock
         val shouldScanContent = ::engine.isInitialized && (
             engine.state.value.isRunning ||
                 engine.state.value.handAutoBetEnabled ||
-                engine.hasActiveBetLock()
+                engine.hasActiveBetLock() ||
+                engine.hasActiveRecoveryFlow()
             )
         if (!shouldScanContent) return
 

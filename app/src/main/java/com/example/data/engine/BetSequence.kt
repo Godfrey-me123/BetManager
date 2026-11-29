@@ -240,7 +240,7 @@ class BetSequence(
         }
 
         // 6. Tap the Bet button (overlay pass-through handled by driver)
-        val tapResult = driver.clickTarget(freshBetButton, allowDebounceSkip = true)
+        val tapResult = driver.clickTarget(freshBetButton, allowDebounceSkip = false)
         if (!tapResult.isProceedable) {
             return abort(stake, "Bet tap failed: ${tapResult.reason}", LogCategory.ERROR, freshStakeReadBack)
         }

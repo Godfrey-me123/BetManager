@@ -6,6 +6,7 @@ import com.example.data.model.AlarmProfileEntity
 import com.example.data.model.CrashRecord
 import com.example.data.model.CustomPatternStrategy
 import com.example.data.model.DiagnosticLogEntry
+import com.example.data.model.GameSessionSnapshot
 import com.example.data.model.LogCategory
 import com.example.data.model.MultiplierRecord
 import com.example.data.model.NotificationHistoryRecord
@@ -221,7 +222,24 @@ class BetManagerRepository(
             .remove(KEY_CONSUMED_TRIGGERS)
             .remove(KEY_TARGET_BOUNDS)
             .remove(KEY_HAND_DROP_BOUNDS)
+            .remove(KEY_GAME_SESSION_SNAPSHOT)
             .commit()
+    }
+
+    fun getGameSessionSnapshot(): GameSessionSnapshot? {
+        return GameSessionSnapshot.fromJsonString(prefs.getString(KEY_GAME_SESSION_SNAPSHOT, null))
+    }
+
+    fun saveGameSessionSnapshot(snapshot: GameSessionSnapshot) {
+        prefs.edit()
+            .putString(KEY_GAME_SESSION_SNAPSHOT, snapshot.toJsonString())
+            .apply()
+    }
+
+    fun clearGameSessionSnapshot() {
+        prefs.edit()
+            .remove(KEY_GAME_SESSION_SNAPSHOT)
+            .apply()
     }
 
     fun getSavedCurrentStake(defaultBase: Double): Double {
@@ -377,5 +395,6 @@ class BetManagerRepository(
         private const val KEY_PRESIGNAL_NOTIFICATION = "presignal_notification_enabled"
         private const val KEY_ALERT_SOUND = "alert_sound_enabled"
         private const val KEY_ALERT_VIBRATION = "alert_vibration_enabled"
+        private const val KEY_GAME_SESSION_SNAPSHOT = "game_session_snapshot_json"
     }
 }

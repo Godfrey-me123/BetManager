@@ -2,11 +2,14 @@ package com.example.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Browser
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +63,8 @@ interface DriverPlatform {
     fun performSetText(nodeId: String, text: String): Boolean
     suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long = 75L): Boolean
     fun performGlobalBack(): Boolean
+    fun openUrlInPackage(url: String, packageName: String): Boolean = false
+    fun findVisibleClickableTargets(): List<UiTarget> = emptyList()
     fun currentTimeMs(): Long = System.currentTimeMillis()
 }
 
@@ -327,6 +332,34 @@ class AndroidAccessibilityPlatform(
 
     override fun performGlobalBack(): Boolean =
         service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+
+    override fun openUrlInPackage(url: String, packageName: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true) && !trimmed.startsWith("http://", ignoreCase = true)) {
+            return false
+        }
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if (packageName.isNotBlank()) {
+                    setPackage(packageName)
+                    if (AccessibilityController.isBrowserPackage(packageName)) {
+                        putExtra(Browser.EXTRA_APPLICATION_ID, packageName)
+                    }
+                }
+            }
+            service.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun findVisibleClickableTargets(): List<UiTarget> {
+        val (_, captured, _) = captureCurrentNodes()
+        return captured
+            .map { it.target }
+            .filter { it.isVisible && it.isEnabled && !it.bounds.isEmpty && (it.isClickable || it.primaryText().isNotBlank()) }
+            .take(60)
+    }
 }
 
 /**
@@ -350,6 +383,14 @@ class AutoTouchDriver(
         withContext(Dispatchers.Default) {
             platform.hasExternalWindowAt(bounds)
         }
+
+    /** Reopens a previously saved full game URL within the active betting platform package. */
+    suspend fun openSavedGameUrl(url: String, packageName: String): Boolean =
+        platform.openUrlInPackage(url, packageName)
+
+    /** Returns visible interactive targets from the foreground screen for safe game reopening. */
+    suspend fun findVisibleClickableTargets(): List<UiTarget> =
+        platform.findVisibleClickableTargets()
 
     /** Performs a real screen tap gesture directly at ([x], [y]) passing through overlays. */
     suspend fun tapCoordinates(
