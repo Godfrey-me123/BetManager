@@ -263,6 +263,71 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         engine.setHandAutoBetEnabled(enabled)
     }
 
+    fun toggleContinuousRecoveryPinkAbove10x(enabled: Boolean) {
+        updateConfig(resetEngineProgression = false) {
+            it.copy(continuousRecoveryPinkAbove10x = enabled)
+        }
+        viewModelScope.launch {
+            repository.log(
+                LogCategory.STRATEGY,
+                "Continuous Recovery — Pink & Above 10x ${if (enabled) "enabled" else "disabled"}"
+            )
+        }
+    }
+
+    fun toggleTimedAutoCashOut(enabled: Boolean) {
+        updateConfig(resetEngineProgression = false) {
+            it.copy(timedAutoCashOutEnabled = enabled).normalized()
+        }
+        viewModelScope.launch {
+            repository.log(
+                LogCategory.STRATEGY,
+                "Timed Auto Cashout (BET Hand) ${if (enabled) "enabled" else "disabled"}"
+            )
+        }
+    }
+
+    fun updateTimedAutoCashOutSeconds(seconds: Double) {
+        if (!seconds.isFinite() || seconds < 0.5 || seconds > 300.0) return
+        val safe = seconds.coerceIn(0.5, 300.0)
+        updateConfig(resetEngineProgression = false) {
+            it.copy(timedAutoCashOutSeconds = safe).normalized()
+        }
+        viewModelScope.launch {
+            val secLabel = if (safe % 1.0 == 0.0) safe.toInt().toString() else safe.toString()
+            repository.log(
+                LogCategory.STRATEGY,
+                "Timed Auto Cashout set to ${secLabel}s"
+            )
+        }
+    }
+
+    fun toggleGameAutoCashOut(enabled: Boolean) {
+        updateConfig(resetEngineProgression = false) {
+            it.copy(gameAutoCashOutEnabled = enabled).normalized()
+        }
+        viewModelScope.launch {
+            repository.log(
+                LogCategory.STRATEGY,
+                "Built-in Game Auto Cash Out ${if (enabled) "enabled" else "disabled"}"
+            )
+        }
+    }
+
+    fun updateGameAutoCashOutTarget(target: Double) {
+        if (!target.isFinite() || target < 1.01 || target > 1000.0) return
+        val safe = target.coerceIn(1.01, 1000.0)
+        updateConfig(resetEngineProgression = false) {
+            it.copy(gameAutoCashOutTarget = safe).normalized()
+        }
+        viewModelScope.launch {
+            repository.log(
+                LogCategory.STRATEGY,
+                "Built-in Game Auto Cash Out target set to ${StakeCalculator.formatStake(safe)}x"
+            )
+        }
+    }
+
     fun toggleKeepScreenAwake(enabled: Boolean) {
         repository.setKeepScreenAwakeEnabled(enabled)
     }
@@ -429,6 +494,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         sb.appendLine("Latest Crash Multiplier: ${state.latestCrashMultiplier?.let { StakeCalculator.formatStake(it) + "x" } ?: "N/A"}")
         sb.appendLine("Game Phase: ${state.phase.name}")
         sb.appendLine("Active Strategy: ${state.activeStrategyName?.takeIf { it.isNotBlank() } ?: "None"}")
+        sb.appendLine("Continuous Recovery (Pink & Above 10x): enabled=${cfg.continuousRecoveryPinkAbove10x}, active=${state.isContinuousRecoveryActive}, owner=${state.continuousRecoveryStrategyName ?: "None"}")
         sb.appendLine("Config: Base ${StakeCalculator.formatStake(cfg.baseStake)} · Target ${StakeCalculator.formatStake(cfg.cashOutTarget)}x · Mode ${cfg.afterLoss.name} · StopLosses ${cfg.stopAfterLosses}")
         sb.appendLine("=== RECENT DIAGNOSTIC LOGS (${logsList.size}) ===")
         val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)

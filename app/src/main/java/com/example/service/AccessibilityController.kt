@@ -214,6 +214,24 @@ object AccessibilityController {
         }
 
         val cancelButton = panelNodes.firstOrNull { isCancelButton(it.target) }?.target
+        val cashOutButtons = findCashOutActionButtons(visibleNodes)
+            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+        val matchedCashOutButton = if (cashOutButtons.isNotEmpty()) {
+            when {
+                preferredBetPanelBounds != null -> {
+                    cashOutButtons.firstOrNull {
+                        it.target.bounds.containsPoint(preferredBetPanelBounds.centerX, preferredBetPanelBounds.centerY) ||
+                            it.target.bounds.overlaps(preferredBetPanelBounds)
+                    } ?: cashOutButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) }
+                }
+                else -> {
+                    val panelNodeIds = panelNodes.mapTo(HashSet()) { it.id }
+                    cashOutButtons.firstOrNull { it.id in panelNodeIds } ?: cashOutButtons.firstOrNull()
+                }
+            }?.target
+        } else {
+            null
+        }
         val autoTabButton = panelNodes.firstOrNull { isTabButton(it.target, "auto", panelNodes) }?.target
         val betTabButton = panelNodes.firstOrNull { isTabButton(it.target, "bet", panelNodes) }?.target
 
@@ -249,7 +267,9 @@ object AccessibilityController {
         val siteUrl = detectSiteUrl(visibleNodes, fullUrl, platformHost)
         val gameName = detectGameName(visibleNodes, fullUrl)
         val (balance, currency) = detectBalanceAndCurrency(visibleNodes, selectedBetButton?.target)
-        val panelTopY = betButtons.firstOrNull()?.target?.bounds?.top ?: rawStakeField?.bounds?.top
+        val panelTopY = betButtons.firstOrNull()?.target?.bounds?.top
+            ?: matchedCashOutButton?.bounds?.top
+            ?: rawStakeField?.bounds?.top
         val phaseAnalysis = detectPhaseAndMultipliers(
             visibleNodes = visibleNodes,
             betButton = selectedBetButton?.target,
@@ -258,6 +278,7 @@ object AccessibilityController {
         )
         val hasCrashGameEvidence = selectedBetButton != null ||
             cancelButton != null ||
+            matchedCashOutButton != null ||
             minusStepper != null ||
             plusStepper != null ||
             phaseAnalysis.liveMultiplier != null ||
@@ -274,6 +295,7 @@ object AccessibilityController {
         val hasGameControls = packageName.isNotBlank() && (
             selectedBetButton != null ||
                 cancelButton != null ||
+                matchedCashOutButton != null ||
                 stakeField != null ||
                 phaseAnalysis.liveMultiplier != null ||
                 phaseAnalysis.ribbonMultipliers.isNotEmpty() ||
@@ -306,6 +328,7 @@ object AccessibilityController {
             ribbonMultipliers = phaseAnalysis.ribbonMultipliers,
             betButton = selectedBetButton?.target,
             cancelButton = cancelButton,
+            cashOutButton = matchedCashOutButton,
             stakeField = stakeField,
             stakeMinusButton = minusStepper,
             stakePlusButton = plusStepper,
@@ -316,6 +339,8 @@ object AccessibilityController {
             hasImeWindow = hasImeWindow,
             autoCashOutState = settlementEvidence.autoCashOutState,
             autoCashOutTarget = settlementEvidence.autoCashOutTarget,
+            autoCashOutSwitchTarget = settlementEvidence.autoCashOutSwitchTarget,
+            autoCashOutTargetField = settlementEvidence.autoCashOutTargetField,
             cashedOutMultiplier = settlementEvidence.cashedOutMultiplier,
             winBannerAmount = settlementEvidence.winBannerAmount,
             conflictReason = null,
@@ -583,6 +608,129 @@ object AccessibilityController {
                 combinedLower.contains("cancel") ||
                 combinedLower.contains("cash")
             if (hasExplicitBetChild && !excluded && matchedIds.add(node.id)) {
+                results += node.copy(
+                    target = t.copy(text = childTexts.joinToString("\n"))
+                )
+            }
+        }
+
+        return results
+    }
+
+    /**
+     * Separate, strict detector for the live clickable CASH OUT action button.
+     * Excludes Auto Cash Out labels/switches/inputs, confirmed "cashed out" banners,
+     * Bet/Cancel buttons, and non-clickable text nodes.
+     */
+    private fun findCashOutActionButtons(nodes: List<ScannedNode>): List<ScannedNode> {
+        val nodeById = nodes.associateBy { it.id }
+        val childrenByParent = nodes.filter { it.parentId != null }.groupBy { it.parentId!! }
+        val maxScreenWidth = nodes.maxOfOrNull { it.target.bounds.right } ?: 1080
+        val matchedIds = linkedSetOf<String>()
+        val results = mutableListOf<ScannedNode>()
+
+        fun isDisqualifiedCashOutNode(target: UiTarget): Boolean {
+            if (!target.isVisible || !target.isEnabled || target.bounds.isEmpty) return true
+            if (target.isEditable || target.isCheckable) return true
+            val clsLower = target.className.lowercase()
+            if (clsLower.contains("edittext") || clsLower.contains("switch") || clsLower.contains("checkbox")) {
+                return true
+            }
+            val lower = target.primaryText().trim().lowercase()
+            val viewLower = target.viewId.lowercase()
+            return lower.contains("auto") ||
+                viewLower.contains("auto") ||
+                lower.contains("cashed") ||
+                viewLower.contains("cashed") ||
+                lower.contains("you won") ||
+                viewLower.contains("win_banner") ||
+                viewLower.contains("my_cashout") ||
+                lower.contains("cancel") ||
+                lower == "bet" ||
+                lower.contains("history") ||
+                lower.contains("all bets") ||
+                lower.contains("my bets")
+        }
+
+        fun isActionCashOutText(lower: String): Boolean {
+            if (lower.isBlank()) return false
+            if (lower.contains("auto") || lower.contains("cashed") || lower.contains("cancel")) return false
+            return lower == "cash out" ||
+                lower == "cashout" ||
+                lower.startsWith("cash out\n") ||
+                lower.startsWith("cash out ") ||
+                lower.startsWith("cashout\n") ||
+                lower.startsWith("cashout ")
+        }
+
+        fun isValidClickableControl(target: UiTarget): Boolean {
+            val isClickableButton = target.isClickable || target.className.contains("Button", ignoreCase = true)
+            val reasonableSize = target.bounds.width in 48..(maxScreenWidth * 0.85f).toInt() &&
+                target.bounds.height in 32..360
+            return isClickableButton && reasonableSize && !isDisqualifiedCashOutNode(target)
+        }
+
+        fun collectDescendantTexts(rootId: String): List<String> {
+            val texts = mutableListOf<String>()
+            val queue = ArrayDeque<String>()
+            childrenByParent[rootId].orEmpty().forEach { queue.add(it.id) }
+            var steps = 0
+            while (queue.isNotEmpty() && steps < 16) {
+                val cid = queue.removeFirst()
+                steps++
+                val c = nodeById[cid] ?: continue
+                if (c.target.isEditable || c.target.className.contains("EditText", ignoreCase = true)) {
+                    return emptyList()
+                }
+                val t = c.target.primaryText().trim()
+                if (t.isNotBlank()) texts += t
+                childrenByParent[cid].orEmpty().forEach { queue.add(it.id) }
+            }
+            return texts
+        }
+
+        // 1) Direct Cash Out nodes (and promote clickable parent when label is a child TextView)
+        for (node in nodes) {
+            val target = node.target
+            if (isDisqualifiedCashOutNode(target)) continue
+            val txt = target.primaryText().trim()
+            val lower = txt.lowercase()
+            val viewLower = target.viewId.lowercase()
+            val looksLikeCashOutText = isActionCashOutText(lower)
+            val looksLikeCashOutId = (viewLower.contains("cash_out") || viewLower.contains("cashout")) &&
+                !viewLower.contains("auto") &&
+                !viewLower.contains("cashed") &&
+                !viewLower.contains("banner")
+
+            if (!looksLikeCashOutText && !looksLikeCashOutId) continue
+
+            val parent = node.parentId?.let { nodeById[it] }
+            val chosen = if (!target.isClickable && parent != null && isValidClickableControl(parent.target)) {
+                parent.copy(
+                    target = parent.target.copy(
+                        text = parent.target.text.ifBlank { txt }
+                    )
+                )
+            } else {
+                node
+            }
+
+            if (isValidClickableControl(chosen.target) && matchedIds.add(chosen.id)) {
+                results += chosen
+            }
+        }
+
+        // 2) Compound WebView <button clickable=true text=""> with child texts like "Cash Out" + "250.00 TZS"
+        for (node in nodes) {
+            if (node.id in matchedIds) continue
+            val t = node.target
+            if (!isValidClickableControl(t) || t.primaryText().isNotBlank()) continue
+            val childTexts = collectDescendantTexts(node.id)
+            if (childTexts.isEmpty()) continue
+            val combinedLower = childTexts.joinToString(" ").trim().lowercase()
+            val hasExplicitCashOutChild = childTexts.any { isActionCashOutText(it.trim().lowercase()) } ||
+                isActionCashOutText(combinedLower)
+            if (hasExplicitCashOutChild && matchedIds.add(node.id)) {
                 results += node.copy(
                     target = t.copy(text = childTexts.joinToString("\n"))
                 )
@@ -1115,6 +1263,8 @@ object AccessibilityController {
     private data class AutoCashOutAndOutcome(
         val autoCashOutState: SwitchState = SwitchState.UNREADABLE,
         val autoCashOutTarget: Double? = null,
+        val autoCashOutSwitchTarget: UiTarget? = null,
+        val autoCashOutTargetField: UiTarget? = null,
         val cashedOutMultiplier: Double? = null,
         val winBannerAmount: Double? = null
     )
@@ -1135,6 +1285,8 @@ object AccessibilityController {
 
         var autoState = SwitchState.UNREADABLE
         var autoTarget: Double? = null
+        var autoSwitchTarget: UiTarget? = null
+        var autoTargetField: UiTarget? = null
 
         if (autoCashLabel != null) {
             val rowNodes = panelNodes.filter { n ->
@@ -1150,15 +1302,20 @@ object AccessibilityController {
                         !n.target.primaryText().lowercase().contains("auto bet")
                 }
             }
+            autoSwitchTarget = switchNode?.target ?: autoCashLabel.target
             if (switchNode?.target?.isChecked != null) {
                 autoState = if (switchNode.target.isChecked) SwitchState.ON else SwitchState.OFF
             } else {
                 val explicitTextSwitch = rowNodes.firstOrNull { n ->
                     val t = n.target.primaryText().trim().lowercase()
                     t == "on" || t == "off"
-                }?.target?.primaryText()?.trim()?.lowercase()
-                if (explicitTextSwitch == "on") autoState = SwitchState.ON
-                else if (explicitTextSwitch == "off") autoState = SwitchState.OFF
+                }
+                if (explicitTextSwitch != null) {
+                    autoSwitchTarget = explicitTextSwitch.target
+                    val t = explicitTextSwitch.target.primaryText().trim().lowercase()
+                    if (t == "on") autoState = SwitchState.ON
+                    else if (t == "off") autoState = SwitchState.OFF
+                }
             }
 
             val targetCandidate = rowNodes.firstOrNull { n ->
@@ -1174,6 +1331,7 @@ object AccessibilityController {
                     (t.isEditable || idLower.contains("cashout") || idLower.contains("target") ||
                         ANY_MULTIPLIER_REGEX.containsMatchIn(lower) || parseNumericValue(lower) != null)
             }
+            autoTargetField = targetCandidate?.target
             autoTarget = targetCandidate?.let { parseNumericValue(it.target.primaryText()) }
                 ?.takeIf { it >= 1.01 }
         }
@@ -1210,6 +1368,8 @@ object AccessibilityController {
         return AutoCashOutAndOutcome(
             autoCashOutState = autoState,
             autoCashOutTarget = autoTarget,
+            autoCashOutSwitchTarget = autoSwitchTarget,
+            autoCashOutTargetField = autoTargetField,
             cashedOutMultiplier = cashedOutMult,
             winBannerAmount = winAmount
         )

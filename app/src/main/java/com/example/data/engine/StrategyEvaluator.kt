@@ -9,7 +9,10 @@ import com.example.data.model.StrategyRuleType
 data class StrategyDecision(
     val shouldBet: Boolean,
     val triggeredRuleName: String?,
-    val reason: String
+    val reason: String,
+    val strategyDbId: Long? = null,
+    val canonicalStrategyId: String? = null,
+    val isContinuousRecovery: Boolean = false
 )
 
 enum class PatternSignalStage {
@@ -30,7 +33,9 @@ data class PatternProgress(
     val conditionDescription: String = "",
     val statusText: String = "No data",
     val triggerSignature: String = "",
-    val matchingMultipliers: List<Double> = emptyList()
+    val matchingMultipliers: List<Double> = emptyList(),
+    val strategyDbId: Long? = null,
+    val canonicalStrategyId: String? = null
 )
 
 data class StrategyEvaluationResult(
@@ -139,7 +144,9 @@ object StrategyEvaluator {
                 val decision = StrategyDecision(
                     shouldBet = true,
                     triggeredRuleName = progress.ruleName,
-                    reason = progress.statusText
+                    reason = progress.statusText,
+                    strategyDbId = progress.strategyDbId,
+                    canonicalStrategyId = progress.canonicalStrategyId
                 )
                 return StrategyEvaluationResult(decision, progress, progressList)
             }
@@ -151,7 +158,9 @@ object StrategyEvaluator {
             val decision = StrategyDecision(
                 shouldBet = false,
                 triggeredRuleName = preSignalRule.ruleName,
-                reason = preSignalRule.statusText
+                reason = preSignalRule.statusText,
+                strategyDbId = preSignalRule.strategyDbId,
+                canonicalStrategyId = preSignalRule.canonicalStrategyId
             )
             return StrategyEvaluationResult(decision, preSignalRule, progressList)
         }
@@ -244,7 +253,9 @@ object StrategyEvaluator {
                     conditionDescription = "$needed consecutive crashes < ${rule.thresholdMultiplier}x",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = matching
+                    matchingMultipliers = matching,
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
 
@@ -304,7 +315,9 @@ object StrategyEvaluator {
                     conditionDescription = "$needed consecutive crashes >= ${rule.thresholdMultiplier}x",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = matching
+                    matchingMultipliers = matching,
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
 
@@ -365,7 +378,9 @@ object StrategyEvaluator {
                     conditionDescription = "$needed consecutive $targetTier rounds",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = matching
+                    matchingMultipliers = matching,
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
 
@@ -445,7 +460,9 @@ object StrategyEvaluator {
                     conditionDescription = "Pattern [${tokens.joinToString(",")}]",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = matching
+                    matchingMultipliers = matching,
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
 
@@ -480,7 +497,9 @@ object StrategyEvaluator {
                     conditionDescription = "Last crash < ${rule.thresholdMultiplier}x",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = if (latest != null) listOf(latest.crashMultiplier) else emptyList()
+                    matchingMultipliers = if (latest != null) listOf(latest.crashMultiplier) else emptyList(),
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
 
@@ -531,7 +550,9 @@ object StrategyEvaluator {
                     conditionDescription = "Wait $wait rounds after >=${rule.thresholdMultiplier}x",
                     statusText = statusText,
                     triggerSignature = sig,
-                    matchingMultipliers = if (triggerRound != null) listOf(triggerRound.crashMultiplier) else emptyList()
+                    matchingMultipliers = if (triggerRound != null) listOf(triggerRound.crashMultiplier) else emptyList(),
+                    strategyDbId = rule.id,
+                    canonicalStrategyId = rule.continuousRecoveryTargetId()
                 )
             }
         }
@@ -568,7 +589,9 @@ object StrategyEvaluator {
         return StrategyDecision(
             shouldBet = progress.isMatched && !progress.isConsumed,
             triggeredRuleName = if (progress.isMatched) rule.name else null,
-            reason = progress.statusText
+            reason = progress.statusText,
+            strategyDbId = rule.id,
+            canonicalStrategyId = rule.continuousRecoveryTargetId()
         )
     }
 

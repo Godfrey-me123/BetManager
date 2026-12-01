@@ -285,6 +285,139 @@ data class PatternOccurrenceRecord(
 
 
 
+/**
+ * Canonical internal strategy identifiers eligible for Optional Continuous Recovery Takeover.
+ * Strictly scoped ONLY to Pink Strategy and Bet After Above 10x.
+ */
+enum class ContinuousRecoveryStrategyId(
+    val id: String,
+    val displayName: String
+) {
+    PINK_STRATEGY("pink_strategy", "Pink Strategy"),
+    BET_AFTER_ABOVE_10X("bet_after_above_10x", "Bet After Above 10x");
+
+    companion object {
+        fun fromId(rawId: String?): ContinuousRecoveryStrategyId? {
+            if (rawId.isNullOrBlank()) return null
+            val trimmed = rawId.trim()
+            return entries.firstOrNull { it.id.equals(trimmed, ignoreCase = true) }
+        }
+    }
+}
+
+object ContinuousRecoveryTargets {
+    const val ID_PINK_STRATEGY = "pink_strategy"
+    const val ID_BET_AFTER_ABOVE_10X = "bet_after_above_10x"
+
+    fun resolve(strategy: CustomPatternStrategy): ContinuousRecoveryStrategyId? {
+        val group = strategy.effectiveGroup()
+        val normName = strategy.name.trim().lowercase(Locale.US).replace(Regex("[\\s\\-_]+"), "_")
+
+        if (group == StrategyGroup.COLOR_SEQUENCE ||
+            strategy.strategyMode == StrategyMode.STRATEGY_C_COLOR_PATTERNS
+        ) {
+            val targetsPink = strategy.getColorSequence().any { it == CrashColorCategory.Pink } ||
+                strategy.getCustomHexSequence().any {
+                    !it.equals("ANY", ignoreCase = true) &&
+                        ColorClassifier.classifyHex(it) == CrashColorCategory.Pink
+                }
+            return if (targetsPink) ContinuousRecoveryStrategyId.PINK_STRATEGY else null
+        }
+
+        if (strategy.multiplierRuleSubtype == MultiplierRuleSubtype.ABOVE_THEN_BELOW) {
+            return if (strategy.aboveThresholdX >= 10.0) {
+                ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X
+            } else {
+                null
+            }
+        }
+
+        if (group == StrategyGroup.TIME_INTERVAL ||
+            strategy.strategyMode == StrategyMode.STRATEGY_B_BIG_INTERVALS
+        ) {
+            val isAbove10xTime = strategy.bigMultiplierThreshold >= 10.0 &&
+                (strategy.postBigWaitMinutes > 0 || strategy.specificAlertTimesCsv.isBlank())
+            return if (isAbove10xTime) {
+                if (normName == "pink_strategy" || normName == "pink") {
+                    ContinuousRecoveryStrategyId.PINK_STRATEGY
+                } else {
+                    ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X
+                }
+            } else {
+                null
+            }
+        }
+
+        // Multiplier Interval / Custom Condition
+        val conds = strategy.getConditions()
+        val hasAbove10xCond = conds.any { cond ->
+            val seqHas10x = cond.sequenceMultipliers.any { it >= 10.0 }
+            val threshHas10x = (cond.comparator == PatternComparator.GREATER_THAN ||
+                cond.comparator == PatternComparator.GREATER_OR_EQUAL ||
+                cond.comparator == PatternComparator.BETWEEN) && cond.threshold >= 10.0
+            seqHas10x || threshHas10x
+        }
+        if (hasAbove10xCond) {
+            return if (normName == "pink_strategy" || normName == "pink") {
+                ContinuousRecoveryStrategyId.PINK_STRATEGY
+            } else {
+                ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X
+            }
+        }
+
+        return null
+    }
+
+    fun resolveId(strategy: CustomPatternStrategy): String? = resolve(strategy)?.id
+
+    fun resolve(rule: StrategyRule): ContinuousRecoveryStrategyId? {
+        return when (rule.type) {
+            StrategyRuleType.COLOR_TIER_STREAK -> {
+                if (rule.colorTier.trim().equals("PINK", ignoreCase = true)) {
+                    ContinuousRecoveryStrategyId.PINK_STRATEGY
+                } else {
+                    null
+                }
+            }
+            StrategyRuleType.CONSECUTIVE_HIGH_MULTIPLIERS,
+            StrategyRuleType.TIME_COOLDOWN -> {
+                if (rule.thresholdMultiplier >= 10.0) {
+                    val normName = rule.name.trim().lowercase(Locale.US).replace(Regex("[\\s\\-_]+"), "_")
+                    if (normName == "pink_strategy" || normName == "pink") {
+                        ContinuousRecoveryStrategyId.PINK_STRATEGY
+                    } else {
+                        ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X
+                    }
+                } else {
+                    null
+                }
+            }
+            StrategyRuleType.CUSTOM_PATTERN -> {
+                val tokens = rule.customPattern
+                    .split(',', ';', ' ')
+                    .map { it.trim().uppercase(Locale.US) }
+                    .filter { it.isNotEmpty() }
+                val hasPinkToken = tokens.any { it == "K" || it == "PINK" }
+                if (hasPinkToken) return ContinuousRecoveryStrategyId.PINK_STRATEGY
+
+                val hasAbove10xToken = tokens.any { raw ->
+                    val clean = if (raw.length > 1 && raw.endsWith("X")) raw.dropLast(1).trimEnd() else raw
+                    when {
+                        clean.startsWith(">=") -> (clean.drop(2).trim().toDoubleOrNull() ?: 0.0) >= 10.0
+                        clean.startsWith(">") -> (clean.drop(1).trim().toDoubleOrNull() ?: 0.0) >= 10.0
+                        else -> (clean.toDoubleOrNull() ?: 0.0) >= 10.0
+                    }
+                }
+                if (hasAbove10xToken) ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X else null
+            }
+            StrategyRuleType.CONSECUTIVE_LOW_MULTIPLIERS,
+            StrategyRuleType.MULTIPLIER_THRESHOLD -> null
+        }
+    }
+
+    fun resolveId(rule: StrategyRule): String? = resolve(rule)?.id
+}
+
 enum class StrategyGroup(val displayTitle: String, val subtitle: String) {
     MULTIPLIER_INTERVAL(
         "A. Multiplier Interval",

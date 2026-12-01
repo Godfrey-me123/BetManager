@@ -37,7 +37,7 @@ import kotlinx.coroutines.launch
         CrashRecord::class,
         MultiplierRecord::class
     ],
-    version = 5,
+    version = 7,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -74,6 +74,25 @@ abstract class BetManagerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN continuousRecoveryPinkAbove10x INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN timedAutoCashOutEnabled INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN timedAutoCashOutSeconds REAL NOT NULL DEFAULT 6.0"
+                )
+            }
+        }
+
         fun getInstance(context: Context): BetManagerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -81,7 +100,7 @@ abstract class BetManagerDatabase : RoomDatabase() {
                     BetManagerDatabase::class.java,
                     "betmanager_db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration()
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()

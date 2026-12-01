@@ -233,6 +233,9 @@ fun BetManagerRoot(
                             onTogglePreSignalNotification = viewModel::togglePreSignalNotification,
                             onToggleAlertSound = viewModel::toggleAlertSound,
                             onToggleAlertVibration = viewModel::toggleAlertVibration,
+                            onToggleContinuousRecovery = viewModel::toggleContinuousRecoveryPinkAbove10x,
+                            onToggleTimedAutoCashOut = viewModel::toggleTimedAutoCashOut,
+                            onTimedAutoCashOutSecondsChange = viewModel::updateTimedAutoCashOutSeconds,
                             onSaveConfig = viewModel::saveStrategyConfig
                         )
                     }

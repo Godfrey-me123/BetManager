@@ -81,6 +81,9 @@ fun SimpleSettingsScreen(
     onTogglePreSignalNotification: (Boolean) -> Unit = {},
     onToggleAlertSound: (Boolean) -> Unit = {},
     onToggleAlertVibration: (Boolean) -> Unit = {},
+    onToggleContinuousRecovery: (Boolean) -> Unit = {},
+    onToggleTimedAutoCashOut: (Boolean) -> Unit = {},
+    onTimedAutoCashOutSecondsChange: (Double) -> Unit = {},
     onSaveConfig: ((StrategyConfig) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -88,6 +91,9 @@ fun SimpleSettingsScreen(
     var addAmountText by remember { mutableStateOf(config.addAmount.toString()) }
     var stopLossesText by remember { mutableStateOf(config.stopAfterLosses.toString()) }
     var cashOutTargetText by remember { mutableStateOf(config.cashOutTarget.toString()) }
+    var timedCashOutSecondsText by remember {
+        mutableStateOf(formatTimedSecondsInput(config.timedAutoCashOutSeconds))
+    }
     var dailyLossText by remember { mutableStateOf(config.dailyLossLimit.toString()) }
     var dailyProfitText by remember { mutableStateOf(config.dailyProfitTarget.toString()) }
     var balanceFloorText by remember { mutableStateOf(config.balanceFloor.toString()) }
@@ -95,8 +101,31 @@ fun SimpleSettingsScreen(
     var toleranceText by remember { mutableStateOf(config.stakeTolerance.toString()) }
     var selectedAfterLossMode by remember(config.afterLoss) { mutableStateOf(config.afterLoss) }
     var selectedBettingMode by remember(config.bettingMode) { mutableStateOf(config.bettingMode) }
+    var selectedContinuousRecovery by remember(config.continuousRecoveryPinkAbove10x) {
+        mutableStateOf(config.continuousRecoveryPinkAbove10x)
+    }
+    var selectedTimedAutoCashOut by remember(config.timedAutoCashOutEnabled) {
+        mutableStateOf(config.timedAutoCashOutEnabled)
+    }
+    var selectedGameAutoCashOut by remember(config.gameAutoCashOutEnabled) {
+        mutableStateOf(config.gameAutoCashOutEnabled)
+    }
+    var gameAutoCashOutTargetText by remember {
+        mutableStateOf(config.gameAutoCashOutTarget.toString())
+    }
     var isSavedMessageVisible by remember { mutableStateOf(false) }
     var moreExpanded by remember { mutableStateOf(false) }
+
+    val parsedTimedSeconds = timedCashOutSecondsText.toDoubleOrNull()
+    val isTimedSecondsValid = parsedTimedSeconds != null &&
+        parsedTimedSeconds.isFinite() &&
+        parsedTimedSeconds >= 0.5 &&
+        parsedTimedSeconds <= 300.0
+
+    val parsedGameTarget = gameAutoCashOutTargetText.toDoubleOrNull()
+    val isGameTargetValid = parsedGameTarget != null &&
+        parsedGameTarget.isFinite() &&
+        parsedGameTarget >= 1.01
 
     LaunchedEffect(config.baseStake) {
         if (baseStakeText.toDoubleOrNull() != config.baseStake) baseStakeText = config.baseStake.toString()
@@ -110,12 +139,24 @@ fun SimpleSettingsScreen(
     LaunchedEffect(config.cashOutTarget) {
         if (cashOutTargetText.toDoubleOrNull() != config.cashOutTarget) cashOutTargetText = config.cashOutTarget.toString()
     }
+    LaunchedEffect(config.timedAutoCashOutSeconds) {
+        if (timedCashOutSecondsText.toDoubleOrNull() != config.timedAutoCashOutSeconds) {
+            timedCashOutSecondsText = formatTimedSecondsInput(config.timedAutoCashOutSeconds)
+        }
+    }
+    LaunchedEffect(config.gameAutoCashOutTarget) {
+        if (gameAutoCashOutTargetText.toDoubleOrNull() != config.gameAutoCashOutTarget) {
+            gameAutoCashOutTargetText = config.gameAutoCashOutTarget.toString()
+        }
+    }
 
     fun handleSave() {
         val bStake = baseStakeText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: config.baseStake
         val aAmount = addAmountText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.addAmount
         val sLosses = stopLossesText.toIntOrNull()?.takeIf { it >= 0 } ?: config.stopAfterLosses
         val cTarget = cashOutTargetText.toDoubleOrNull()?.takeIf { it >= 1.01 } ?: config.cashOutTarget
+        val tCashOutSeconds = parsedTimedSeconds?.takeIf { isTimedSecondsValid } ?: config.timedAutoCashOutSeconds
+        val gTarget = parsedGameTarget?.takeIf { isGameTargetValid } ?: config.gameAutoCashOutTarget
         val dLoss = dailyLossText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.dailyLossLimit
         val dProfit = dailyProfitText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.dailyProfitTarget
         val bFloor = balanceFloorText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.balanceFloor
@@ -129,13 +170,24 @@ fun SimpleSettingsScreen(
             stopAfterLosses = sLosses,
             cashOutTarget = cTarget,
             targetMultiplier = cTarget,
+            timedAutoCashOutEnabled = selectedTimedAutoCashOut,
+            timedAutoCashOutSeconds = tCashOutSeconds,
+            gameAutoCashOutEnabled = selectedGameAutoCashOut,
+            gameAutoCashOutTarget = gTarget,
             bettingMode = selectedBettingMode,
             dailyLossLimit = dLoss,
             dailyProfitTarget = dProfit,
             balanceFloor = bFloor,
             scanHeartbeatMs = hBeat,
-            stakeTolerance = tol
+            stakeTolerance = tol,
+            continuousRecoveryPinkAbove10x = selectedContinuousRecovery
         ).syncProgressionFromLegacy()
+        if (!isTimedSecondsValid) {
+            timedCashOutSecondsText = formatTimedSecondsInput(tCashOutSeconds)
+        }
+        if (!isGameTargetValid) {
+            gameAutoCashOutTargetText = gTarget.toString()
+        }
         if (onSaveConfig != null) {
             onSaveConfig(updated)
         } else {
@@ -144,6 +196,8 @@ fun SimpleSettingsScreen(
             onAddAmountChange(aAmount)
             onStopAfterLossesChange(sLosses)
             onCashOutTargetChange(cTarget)
+            onToggleTimedAutoCashOut(selectedTimedAutoCashOut)
+            onTimedAutoCashOutSecondsChange(tCashOutSeconds)
             onBettingModeChange(selectedBettingMode)
             onDailyLossLimitChange(dLoss)
             onDailyProfitTargetChange(dProfit)
@@ -302,6 +356,117 @@ fun SimpleSettingsScreen(
                             .fillMaxWidth()
                             .testTag("target_multiplier_input")
                     )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Timed Auto Cashout (BET Hand)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (selectedTimedAutoCashOut) {
+                                    "ON: BET hand requests Cash Out after ${formatTimedSecondsInput(parsedTimedSeconds?.takeIf { isTimedSecondsValid } ?: config.timedAutoCashOutSeconds)}s of confirmed upward flight"
+                                } else {
+                                    "OFF: Separate from multiplier Auto Cash Out; existing BET & game Auto Cash Out rules apply"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (selectedTimedAutoCashOut) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = selectedTimedAutoCashOut,
+                            onCheckedChange = { checked ->
+                                selectedTimedAutoCashOut = checked
+                                onToggleTimedAutoCashOut(checked)
+                            },
+                            modifier = Modifier.testTag("timed_cashout_toggle")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = timedCashOutSecondsText,
+                        onValueChange = { raw ->
+                            timedCashOutSecondsText = raw
+                        },
+                        label = { Text("Timed Auto Cashout delay (seconds)") },
+                        isError = !isTimedSecondsValid,
+                        supportingText = {
+                            Text(
+                                if (isTimedSecondsValid) {
+                                    "Default: 6s. Measured after multiplier confirms upward movement (0.5s - 300s)."
+                                } else {
+                                    "Enter a positive number between 0.5 and 300 seconds."
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("timed_cashout_seconds_input")
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Built-in Game Auto Cash Out",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (selectedGameAutoCashOut) {
+                                    "ON: Verifies game switch is ON and target is set before placing bet"
+                                } else {
+                                    "OFF: Game Auto Cash Out configuration skipped"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (selectedGameAutoCashOut) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = selectedGameAutoCashOut,
+                            onCheckedChange = { checked ->
+                                selectedGameAutoCashOut = checked
+                            },
+                            modifier = Modifier.testTag("game_autocashout_toggle")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = gameAutoCashOutTargetText,
+                        onValueChange = { raw -> gameAutoCashOutTargetText = raw },
+                        label = { Text("Game Auto Cash Out target (e.g. 2.50x)") },
+                        isError = !isGameTargetValid,
+                        supportingText = {
+                            Text(if (isGameTargetValid) "Configured on game before bet placement." else "Enter target >= 1.01")
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("game_autocashout_target_input")
+                    )
                 }
             }
 
@@ -323,6 +488,43 @@ fun SimpleSettingsScreen(
                                 Text(label, maxLines = 1)
                             }
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Continuous Recovery — Pink & Above 10x",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (selectedContinuousRecovery) {
+                                    "ON: After Pink or Above 10x triggers and loses, recovery continues every round until win or stop limit"
+                                } else {
+                                    "OFF: Pink & Above 10x wait for a fresh pattern signal before every recovery bet"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (selectedContinuousRecovery) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = selectedContinuousRecovery,
+                            onCheckedChange = { checked ->
+                                selectedContinuousRecovery = checked
+                                onToggleContinuousRecovery(checked)
+                            },
+                            modifier = Modifier.testTag("continuous_recovery_toggle")
+                        )
                     }
                 }
             }
@@ -587,4 +789,9 @@ private fun SettingsSectionCard(
             content()
         }
     }
+}
+
+private fun formatTimedSecondsInput(seconds: Double): String {
+    if (!seconds.isFinite() || seconds <= 0.0) return "6"
+    return if (seconds % 1.0 == 0.0) seconds.toInt().toString() else seconds.toString()
 }

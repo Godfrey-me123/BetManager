@@ -219,6 +219,9 @@ class BetManagerRepository(
             .remove(KEY_CURRENT_STAKE)
             .remove(KEY_CONSECUTIVE_LOSSES)
             .remove(KEY_RECOVERY_DEFICIT)
+            .remove(KEY_RECOVERY_OWNER_ID)
+            .remove(KEY_RECOVERY_RULE_DB_ID)
+            .remove(KEY_RECOVERY_OWNER_NAME)
             .remove(KEY_CONSUMED_TRIGGERS)
             .remove(KEY_TARGET_BOUNDS)
             .remove(KEY_HAND_DROP_BOUNDS)
@@ -258,6 +261,27 @@ class BetManagerRepository(
             .putInt(KEY_CONSECUTIVE_LOSSES, consecutiveLosses)
             .putFloat(KEY_RECOVERY_DEFICIT, recoveryDeficit.toFloat())
             .apply()
+    }
+
+    fun saveContinuousRecoveryOwner(ownerId: String?, ruleDbId: Long?, ownerName: String?) {
+        val editor = prefs.edit()
+        if (ownerId.isNullOrBlank()) {
+            editor.remove(KEY_RECOVERY_OWNER_ID)
+                .remove(KEY_RECOVERY_RULE_DB_ID)
+                .remove(KEY_RECOVERY_OWNER_NAME)
+        } else {
+            editor.putString(KEY_RECOVERY_OWNER_ID, ownerId)
+                .putLong(KEY_RECOVERY_RULE_DB_ID, ruleDbId ?: -1L)
+                .putString(KEY_RECOVERY_OWNER_NAME, ownerName ?: ownerId)
+        }
+        editor.apply()
+    }
+
+    fun getSavedContinuousRecoveryOwner(): Triple<String, Long?, String>? {
+        val id = prefs.getString(KEY_RECOVERY_OWNER_ID, null)?.takeIf { it.isNotBlank() } ?: return null
+        val dbId = prefs.getLong(KEY_RECOVERY_RULE_DB_ID, -1L).takeIf { it >= 0L }
+        val name = prefs.getString(KEY_RECOVERY_OWNER_NAME, null)?.takeIf { it.isNotBlank() } ?: id
+        return Triple(id, dbId, name)
     }
 
     fun getConsecutiveLosses(): Int = prefs.getInt(KEY_CONSECUTIVE_LOSSES, 0)
@@ -382,6 +406,9 @@ class BetManagerRepository(
         private const val KEY_CURRENT_STAKE = "current_stake"
         private const val KEY_CONSECUTIVE_LOSSES = "consecutive_losses"
         private const val KEY_RECOVERY_DEFICIT = "recovery_deficit"
+        private const val KEY_RECOVERY_OWNER_ID = "continuous_recovery_owner_id"
+        private const val KEY_RECOVERY_RULE_DB_ID = "continuous_recovery_rule_db_id"
+        private const val KEY_RECOVERY_OWNER_NAME = "continuous_recovery_owner_name"
         private const val KEY_CONSUMED_TRIGGERS = "consumed_trigger_signatures"
         private const val KEY_HAND_X = "overlay_hand_x"
         private const val KEY_HAND_Y = "overlay_hand_y"

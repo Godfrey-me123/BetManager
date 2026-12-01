@@ -429,14 +429,17 @@ fun SimpleHomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            val (badgeText, badgeBg, badgeTextCol) = when (engineState.patternSignalStage) {
-                                PatternSignalStage.HIGH_SIGNAL -> Triple("🔔 TIME TO BET!", EmeraldPrimary.copy(alpha = 0.18f), EmeraldPrimary)
-                                PatternSignalStage.PRE_SIGNAL -> Triple("⚠️ PRE-SIGNAL (1 AWAY)", GoldAccent.copy(alpha = 0.18f), GoldAccent)
-                                PatternSignalStage.NONE -> if (config.bettingMode == com.example.data.model.BettingMode.BET_EVERY_ROUND) {
+                            val (badgeText, badgeBg, badgeTextCol) = when {
+                                engineState.isContinuousRecoveryActive ->
+                                    Triple("RECOVERY TAKEOVER", GoldAccent.copy(alpha = 0.22f), GoldAccent)
+                                engineState.patternSignalStage == PatternSignalStage.HIGH_SIGNAL ->
+                                    Triple("🔔 TIME TO BET!", EmeraldPrimary.copy(alpha = 0.18f), EmeraldPrimary)
+                                engineState.patternSignalStage == PatternSignalStage.PRE_SIGNAL ->
+                                    Triple("⚠️ PRE-SIGNAL (1 AWAY)", GoldAccent.copy(alpha = 0.18f), GoldAccent)
+                                config.bettingMode == com.example.data.model.BettingMode.BET_EVERY_ROUND ->
                                     Triple("BET EVERY ROUND", MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), MaterialTheme.colorScheme.primary)
-                                } else {
+                                else ->
                                     Triple("WATCHING", MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
                             }
 
                             Surface(
@@ -563,6 +566,18 @@ fun SimpleHomeScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.testTag("pattern_progress_text")
                             )
+                            if (engineState.continuousRecoveryEnabled) {
+                                Text(
+                                    text = if (engineState.isContinuousRecoveryActive) {
+                                        "Continuous Recovery active (${engineState.continuousRecoveryStrategyName ?: "Pink / Above 10x"}) — returns to signal mode after win"
+                                    } else {
+                                        "Continuous Recovery — Pink & Above 10x: Armed"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (engineState.isContinuousRecoveryActive) GoldAccent else EmeraldPrimary,
+                                    modifier = Modifier.testTag("continuous_recovery_home_status")
+                                )
+                            }
                         }
                     }
                 }

@@ -228,6 +228,21 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     val s = repository.getNotificationSettings()
                     repository.saveNotificationSettings(s.copy(vibrationEnabled = next))
                 }
+            },
+            onToggleContinuousRecovery = {
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    val next = !c.continuousRecoveryPinkAbove10x
+                    repository.saveConfig(c.copy(continuousRecoveryPinkAbove10x = next))
+                    engine.syncStakeWithConfig(resetProgression = false)
+                    launch(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@ScreenEarnerAccessibilityService,
+                            if (next) "Continuous Recovery (Pink/10x) ON" else "Continuous Recovery (Pink/10x) OFF",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
         )
 
@@ -289,7 +304,10 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             alarmHighSignalEnabled = p.alarmHighSignalEnabled,
                             preSignalEnabled = p.preSignalEnabled,
                             alertSoundEnabled = p.alertSoundEnabled,
-                            alertVibrationEnabled = p.alertVibrationEnabled
+                            alertVibrationEnabled = p.alertVibrationEnabled,
+                            continuousRecoveryPinkAbove10x = d.config.continuousRecoveryPinkAbove10x,
+                            isContinuousRecoveryActive = ui.isContinuousRecoveryActive,
+                            continuousRecoveryStrategyName = ui.continuousRecoveryStrategyName
                         )
                     )
                     if (!exited && (ui.recoveryState.isInRecoveryFlow || ui.recoveryStatusMessage == "Game recovered")) {

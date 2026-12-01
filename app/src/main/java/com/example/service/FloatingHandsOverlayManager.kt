@@ -61,7 +61,10 @@ data class OverlayInfo(
     val alarmHighSignalEnabled: Boolean = true,
     val preSignalEnabled: Boolean = true,
     val alertSoundEnabled: Boolean = true,
-    val alertVibrationEnabled: Boolean = true
+    val alertVibrationEnabled: Boolean = true,
+    val continuousRecoveryPinkAbove10x: Boolean = false,
+    val isContinuousRecoveryActive: Boolean = false,
+    val continuousRecoveryStrategyName: String? = null
 )
 
 /**
@@ -90,7 +93,8 @@ class FloatingHandsOverlayManager(
     private val onToggleAlarmHighSignal: () -> Unit = {},
     private val onTogglePreSignal: () -> Unit = {},
     private val onToggleAlertSound: () -> Unit = {},
-    private val onToggleAlertVibration: () -> Unit = {}
+    private val onToggleAlertVibration: () -> Unit = {},
+    private val onToggleContinuousRecovery: () -> Unit = {}
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -149,6 +153,7 @@ class FloatingHandsOverlayManager(
     private var preSignalBtn: TextView? = null
     private var alertSoundBtn: TextView? = null
     private var alertVibrateBtn: TextView? = null
+    private var continuousRecoveryBtn: TextView? = null
 
     private val layoutParams = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -695,6 +700,19 @@ class FloatingHandsOverlayManager(
         alertRow2.addView(alertVibrateBtn, weightParams(start = 4))
         setTab.addView(alertRow2)
 
+        setTab.addView(label("CONTINUOUS RECOVERY (PINK & ABOVE 10x)", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        continuousRecoveryBtn = button("Continuous Recovery (Pink/10x): OFF", C_SOFT, C_INK, C_BORDER) {
+            onToggleContinuousRecovery()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        setTab.addView(continuousRecoveryBtn)
+
         val fullFromSettings = button("Open Full Screen Settings", C_SOFT, C_INK, C_BORDER) {
             onOpenApp()
         }.apply {
@@ -767,6 +785,7 @@ class FloatingHandsOverlayManager(
         lossDoubleBtn = null; lossAddBtn = null; lossKeepBtn = null
         settingsStakeSummary = null; settingsStakeMinus = null; settingsStakePlus = null
         alarmHighSignalBtn = null; preSignalBtn = null; alertSoundBtn = null; alertVibrateBtn = null
+        continuousRecoveryBtn = null
         lastRenderedRulesKey = ""
     }
 
@@ -843,8 +862,19 @@ class FloatingHandsOverlayManager(
         // Live Tab
         statusText?.text = info.statusLine
         patternText?.apply {
-            text = if (info.patternSummary.isNotBlank()) info.patternSummary else "Pattern: Waiting for data"
-            setTextColor(if (info.isPatternMatched) C_GREEN_DARK else C_INK)
+            text = when {
+                info.isContinuousRecoveryActive ->
+                    "CONTINUOUS RECOVERY: ${info.continuousRecoveryStrategyName ?: "Pink / Above 10x"}"
+                info.patternSummary.isNotBlank() -> info.patternSummary
+                else -> "Pattern: Waiting for data"
+            }
+            setTextColor(
+                when {
+                    info.isContinuousRecoveryActive -> C_AMBER
+                    info.isPatternMatched -> C_GREEN_DARK
+                    else -> C_INK
+                }
+            )
         }
         multipliersContainer?.apply {
             removeAllViews()
@@ -1015,6 +1045,14 @@ class FloatingHandsOverlayManager(
         alertVibrateBtn?.apply {
             text = if (info.alertVibrationEnabled) "Vibrate: ON" else "Vibrate: OFF"
             stylePillButton(this, info.alertVibrationEnabled)
+        }
+        continuousRecoveryBtn?.apply {
+            text = if (info.continuousRecoveryPinkAbove10x) {
+                "Cont. Rec (Pink & 10x): ON"
+            } else {
+                "Cont. Rec (Pink & 10x): OFF"
+            }
+            stylePillButton(this, info.continuousRecoveryPinkAbove10x)
         }
     }
 

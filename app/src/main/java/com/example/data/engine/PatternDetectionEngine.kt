@@ -1152,6 +1152,7 @@ class PatternDetectionEngine {
         nowMs: Long
     ): PatternProgress {
         val sig = strategy.lastTriggeredOccurrenceKey.orEmpty()
+        val canonicalId = com.example.data.model.ContinuousRecoveryTargets.resolveId(strategy)
         if (strategy.currentlyReached && sig.isNotBlank()) {
             return PatternProgress(
                 ruleName = strategy.name,
@@ -1160,7 +1161,9 @@ class PatternDetectionEngine {
                 isMatched = true,
                 signalStage = PatternSignalStage.HIGH_SIGNAL,
                 statusText = "PATTERN MET: ${strategy.name}",
-                triggerSignature = sig
+                triggerSignature = sig,
+                strategyDbId = strategy.id,
+                canonicalStrategyId = canonicalId
             )
         }
 

@@ -17,7 +17,9 @@ data class BetAttemptResult(
     val stakeWanted: Double,
     val stakeReadBack: String = "",
     val reason: String,
-    val usingHandIndex: Int = 1
+    val usingHandIndex: Int = 1,
+    val verifiedAutoCashOutState: com.example.service.SwitchState = com.example.service.SwitchState.UNREADABLE,
+    val verifiedAutoCashOutTarget: Double? = null
 )
 
 /**
@@ -133,6 +135,60 @@ class BetSequence(
 
         if (budgetExpired()) {
             return abort(stake, "Bet window budget expired", LogCategory.SKIP)
+        }
+
+        // 3.5 Configure built-in Game Auto Cash Out if enabled
+        var verifiedAutoCashOutState = scan.autoCashOutState
+        var verifiedAutoCashOutTarget = scan.autoCashOutTarget
+
+        if (config.gameAutoCashOutEnabled) {
+            val currentAutoState = scan.autoCashOutState
+            val autoSwitch = scan.autoCashOutSwitchTarget
+            if (currentAutoState == com.example.service.SwitchState.OFF && autoSwitch != null) {
+                onLog(LogCategory.STAKE, "Enabling game Auto Cash Out", "Toggling game auto cash out switch ON")
+                driver.clickTarget(autoSwitch, allowDebounceSkip = false)
+                delay(250L)
+            }
+            val postSwitchScan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+            val postSwitchState = postSwitchScan.autoCashOutState
+            if (postSwitchState != com.example.service.SwitchState.ON) {
+                return abort(stake, "Game Auto Cash Out switch unverified or OFF (state=${postSwitchState.name})", LogCategory.ERROR)
+            }
+            verifiedAutoCashOutState = postSwitchState
+
+            val targetVal = config.gameAutoCashOutTarget.takeIf { it >= 1.01 } ?: 2.0
+            val targetField = postSwitchScan.autoCashOutTargetField ?: scan.autoCashOutTargetField
+            val currentAutoTarget = postSwitchScan.autoCashOutTarget
+            if (currentAutoTarget == null || abs(currentAutoTarget - targetVal) > 0.05) {
+                if (targetField != null) {
+                    onLog(LogCategory.STAKE, "Setting game Auto Cash Out target to $targetVal", "Target bounds ${targetField.bounds}")
+                    val targetEntry = driver.setVerifiedAutoCashOutTarget(
+                        fieldBounds = targetField.bounds,
+                        initialTarget = targetField,
+                        expectedValue = targetVal,
+                        formattedText = StakeCalculator.formatStake(targetVal),
+                        preferredBetPanelBounds = preferredBetBounds
+                    )
+                    if (!targetEntry.success) {
+                        return abort(stake, targetEntry.errorReason ?: "Auto cashout target unverified", LogCategory.ERROR)
+                    }
+                    verifiedAutoCashOutTarget = targetEntry.readBackValue ?: targetVal
+                } else {
+                    return abort(stake, "Game Auto Cash Out target field not found", LogCategory.ERROR)
+                }
+            } else {
+                verifiedAutoCashOutTarget = currentAutoTarget
+            }
+
+            val finalVerifyScan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+            if (finalVerifyScan.autoCashOutState != com.example.service.SwitchState.ON) {
+                return abort(stake, "Game Auto Cash Out switch became OFF during final verification", LogCategory.ERROR)
+            }
+            val finalTarget = finalVerifyScan.autoCashOutTarget
+            if (finalTarget == null || abs(finalTarget - targetVal) > 0.05) {
+                return abort(stake, "Game Auto Cash Out target verification mismatch (read=${finalTarget ?: "null"}, expected=$targetVal)", LogCategory.ERROR)
+            }
+            verifiedAutoCashOutTarget = finalTarget
         }
 
         // 4. Set stake with AutoTouchDriver (skip typing if game field already shows target stake within tolerance)
@@ -275,7 +331,9 @@ class BetSequence(
                 stakeWanted = stake,
                 stakeReadBack = freshStakeReadBack,
                 reason = "Bet placed $formattedStake",
-                usingHandIndex = usingHandIndex
+                usingHandIndex = usingHandIndex,
+                verifiedAutoCashOutState = verifiedAutoCashOutState,
+                verifiedAutoCashOutTarget = verifiedAutoCashOutTarget
             )
         } else {
             onLog(
@@ -289,7 +347,9 @@ class BetSequence(
                 stakeWanted = stake,
                 stakeReadBack = freshStakeReadBack,
                 reason = "bet not confirmed",
-                usingHandIndex = usingHandIndex
+                usingHandIndex = usingHandIndex,
+                verifiedAutoCashOutState = verifiedAutoCashOutState,
+                verifiedAutoCashOutTarget = verifiedAutoCashOutTarget
             )
         }
     }

@@ -198,7 +198,10 @@ data class StrategyConfig(
     val minStake: Double = 0.0,
     val maxStake: Double = 0.0,
     val cashOutUntrackedBets: Boolean = true,
-    val queueBetDuringFlight: Boolean = false
+    val queueBetDuringFlight: Boolean = false,
+    val continuousRecoveryPinkAbove10x: Boolean = false,
+    val timedAutoCashOutEnabled: Boolean = false,
+    val timedAutoCashOutSeconds: Double = 6.0
 ) {
     /**
      * SINGLE SOURCE OF TRUTH: [afterLoss] + [addAmount] decide the stake progression.
@@ -215,12 +218,17 @@ data class StrategyConfig(
             AfterLossMode.ADD -> StakeProgressionMode.ADD_AMOUNT
             AfterLossMode.KEEP -> StakeProgressionMode.DISABLED
         }
+        val safeTimedSeconds = timedAutoCashOutSeconds
+            .takeIf { it.isFinite() && it >= 0.5 }
+            ?.coerceAtMost(300.0)
+            ?: 6.0
         return copy(
             lossProgressionEnabled = afterLoss != AfterLossMode.KEEP,
             lossProgressionMode = syncedMode,
             lossProgressionAddAmount = addAmount.coerceAtLeast(0.0),
             isMartingaleEnabled = afterLoss != AfterLossMode.KEEP,
-            targetMultiplier = cashOutTarget.coerceAtLeast(1.01)
+            targetMultiplier = cashOutTarget.coerceAtLeast(1.01),
+            timedAutoCashOutSeconds = safeTimedSeconds
         )
     }
 

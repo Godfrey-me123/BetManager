@@ -497,6 +497,27 @@ class AutoTouchDriver(
     }
 
     /**
+     * Executes a click on a verified visible, enabled, and clickable Cash Out control
+     * through the same shared AutoTouchDriver touch/node infrastructure.
+     * Never falls back to blind screen coordinates when a clickable target is missing.
+     */
+    suspend fun clickCashOutTarget(target: UiTarget): ClickResult {
+        if (!target.isVisible) {
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target not visible")
+        }
+        if (!target.isEnabled) {
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target disabled")
+        }
+        if (target.bounds.isEmpty) {
+            return ClickResult(ClickOutcome.FAILED, "Cash Out target has empty bounds")
+        }
+        if (!target.isClickable && !target.className.contains("Button", ignoreCase = true)) {
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target is not clickable")
+        }
+        return clickTarget(target, allowDebounceSkip = false)
+    }
+
+    /**
      * Section 2.3 (a–e):
      * a. Click the field so the page focuses it, wait 200ms.
      * b. Take FOCUS_INPUT. Use only if its bounds overlap the target field bounds;
@@ -608,6 +629,41 @@ class AutoTouchDriver(
             readBackText = lastShownText,
             readBackValue = finalParsed,
             errorReason = "$fieldLabel could not be set (field shows $lastShownText)"
+        )
+    }
+
+    suspend fun setVerifiedAutoCashOutTarget(
+        fieldBounds: RectBounds,
+        initialTarget: UiTarget,
+        expectedValue: Double,
+        formattedText: String,
+        preferredBetPanelBounds: RectBounds? = null
+    ): FieldEntryResult {
+        var lastShownText = initialTarget.primaryText()
+        for (attempt in 1..2) {
+            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false)
+            if (!clickRes.isProceedable) {
+                return FieldEntryResult(false, lastShownText, null, clickRes.reason)
+            }
+            delay(200L)
+            if (initialTarget.nodeId.isNotBlank()) {
+                platform.performSetText(initialTarget.nodeId, formattedText)
+            }
+            delay(250L)
+            val fresh = platform.scanScreenWithPanel(preferredBetPanelBounds)
+            val currentVal = fresh.autoCashOutTarget
+            if (currentVal != null && abs(currentVal - expectedValue) <= 0.05) {
+                return FieldEntryResult(true, formattedText, currentVal)
+            }
+        }
+        val freshScan = platform.scanScreenWithPanel(preferredBetPanelBounds)
+        val readVal = freshScan.autoCashOutTarget
+        val success = readVal != null && abs(readVal - expectedValue) <= 0.05
+        return FieldEntryResult(
+            success = success,
+            readBackText = readVal?.toString() ?: "unreadable",
+            readBackValue = readVal,
+            errorReason = if (!success) "Auto cashout target unverified (read=${readVal ?: "null"})" else null
         )
     }
 

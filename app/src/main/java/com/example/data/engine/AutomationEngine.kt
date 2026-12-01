@@ -42,6 +42,11 @@ enum class FloatingHandState {
     LOCKED
 }
 
+enum class BetHandAction {
+    BET,
+    TIMED_CASHOUT
+}
+
 data class ActiveBetRecord(
     val roundSignature: String,
     val stake: Double,
@@ -77,6 +82,7 @@ data class EngineUiState(
     val handAutoBetEnabled: Boolean = false,
     val handState: FloatingHandState = FloatingHandState.WAITING,
     val handStatusText: String = "Waiting",
+    val handAction: BetHandAction = BetHandAction.BET,
     val lastRoundId: String? = null,
     val recordedMultipliers: List<Double> = emptyList(),
     val patternProgress: PatternProgress = PatternProgress(),
@@ -89,7 +95,13 @@ data class EngineUiState(
     val targetMultiplier: Double = 2.0,
     val recoveryDeficit: Double = 0.0,
     val recoveryState: GameRecoveryState = GameRecoveryState.IDLE,
-    val recoveryStatusMessage: String? = null
+    val recoveryStatusMessage: String? = null,
+    val timedAutoCashOutEnabled: Boolean = false,
+    val timedAutoCashOutSeconds: Double = 6.0,
+    val continuousRecoveryEnabled: Boolean = false,
+    val isContinuousRecoveryActive: Boolean = false,
+    val continuousRecoveryStrategyId: com.example.data.model.ContinuousRecoveryStrategyId? = null,
+    val continuousRecoveryStrategyName: String? = null
 )
 
 /**
@@ -99,7 +111,8 @@ data class EngineUiState(
  */
 class AutomationEngine(
     private val repository: BetManagerRepository,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val elapsedRealtimeProvider: () -> Long = { android.os.SystemClock.elapsedRealtime() }
 ) {
     private val _state = MutableStateFlow(EngineUiState())
     val state: StateFlow<EngineUiState> = _state.asStateFlow()
@@ -140,6 +153,30 @@ class AutomationEngine(
     private var activeSessionSnapshot: GameSessionSnapshot? = null
     private var sessionIntentionallyStopped: Boolean = false
     private var lastLoggedRecoveryKey: String? = null
+
+    private data class TimedCashOutSession(
+        val betId: String,
+        val roundSignature: String,
+        val roundKey: String,
+        val platformPackage: String,
+        val gameId: String?,
+        val gameName: String,
+        val configuredDelayMs: Long,
+        var previousValidMultiplier: Double? = null,
+        var flightUpwardConfirmed: Boolean = false,
+        var startedElapsedMs: Long? = null,
+        var sawCashOutButtonVisible: Boolean = false,
+        var dispatchAttempted: Boolean = false,
+        var cashOutRequested: Boolean = false,
+        var invalidated: Boolean = false,
+        var invalidatedReason: String? = null,
+        var timerJob: kotlinx.coroutines.Job? = null
+    )
+
+    private val timedStateLock = Any()
+    private var timedCashOutSession: TimedCashOutSession? = null
+    private val timedCashOutInvalidatedSignatures = mutableSetOf<String>()
+    private var lastNonFlightLiveMultiplier: Double? = null
 
     fun activeTargetBounds(): RectBounds? = calibratedBetBounds ?: calibratedHandBounds
 
@@ -297,7 +334,9 @@ class AutomationEngine(
                             "Bet target calibrated"
                         } else {
                             "Drag BET hand onto game Bet button"
-                        }
+                        },
+                        timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                        timedAutoCashOutSeconds = config.timedAutoCashOutSeconds
                     )
                 }
             }
@@ -415,13 +454,18 @@ class AutomationEngine(
                 if (allowReset || (idleReset && kotlin.math.abs(updatedStake - curState.currentStake) > 0.001)) {
                     repository.saveSessionProgression(updatedStake, updatedLosses, updatedDeficit)
                 }
+                if (!config.timedAutoCashOutEnabled) {
+                    invalidateTimedCashOut("Timed Auto Cashout disabled in settings", markSignatureInvalid = false)
+                }
                 _state.update {
                     it.copy(
                         currentStake = updatedStake,
                         consecutiveLosses = updatedLosses,
                         recoveryDeficit = updatedDeficit,
                         afterLossMode = config.afterLoss,
-                        targetMultiplier = safeTarget
+                        targetMultiplier = safeTarget,
+                        timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                        timedAutoCashOutSeconds = config.timedAutoCashOutSeconds
                     )
                 }
             }
@@ -441,7 +485,9 @@ class AutomationEngine(
                         consecutiveLosses = 0,
                         recoveryDeficit = 0.0,
                         afterLossMode = config.afterLoss,
-                        targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01)
+                        targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01),
+                        timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                        timedAutoCashOutSeconds = config.timedAutoCashOutSeconds
                     )
                 }
                 base
@@ -457,6 +503,7 @@ class AutomationEngine(
         this.betSequence = BetSequence(
             driver = driver,
             scheduler = scheduler,
+            timeProvider = { elapsedRealtimeProvider() },
             onLog = { cat, msg, details -> repository.log(cat, msg, details) }
         )
         _state.update { it.copy(serviceConnected = true) }
@@ -579,7 +626,10 @@ class AutomationEngine(
                     statusLine = "Looking at the game...",
                     handState = FloatingHandState.WAITING,
                     handStatusText = "Scanning",
-                    recoveryState = carryForwardSession.recoveryState
+                    handAction = BetHandAction.BET,
+                    recoveryState = carryForwardSession.recoveryState,
+                    timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                    timedAutoCashOutSeconds = config.timedAutoCashOutSeconds
                 )
             }
             repository.log(
@@ -624,6 +674,7 @@ class AutomationEngine(
         startJob?.cancel()
         startJob = null
         scheduler?.stopHeartbeat()
+        invalidateTimedCashOut("Stopped: $reason", markSignatureInvalid = true)
         sessionIntentionallyStopped = true
         lastLoggedRecoveryKey = null
         activeSessionSnapshot = activeSessionSnapshot?.copy(
@@ -643,6 +694,7 @@ class AutomationEngine(
                 statusLine = "Stopped: $reason",
                 handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
                 handStatusText = "Paused",
+                handAction = BetHandAction.BET,
                 recoveryState = GameRecoveryState.IDLE,
                 recoveryStatusMessage = null
             )
@@ -658,6 +710,7 @@ class AutomationEngine(
         scheduler?.stopHeartbeat()
         timerTickJob?.cancel()
         timerTickJob = null
+        invalidateTimedCashOut("Exited session", markSignatureInvalid = true)
         sessionIntentionallyStopped = true
         lastLoggedRecoveryKey = null
         activeSessionSnapshot = activeSessionSnapshot?.copy(
@@ -684,6 +737,7 @@ class AutomationEngine(
                 statusLine = "Exited",
                 handState = FloatingHandState.WAITING,
                 handStatusText = "Exited",
+                handAction = BetHandAction.BET,
                 isAlarmActive = false,
                 activeAlarmTitle = null,
                 recoveryState = GameRecoveryState.IDLE,
@@ -714,10 +768,16 @@ class AutomationEngine(
                 sawCancelOrFlightAfterBet = false
                 isBetActionPending = false
                 previousPhase = GamePhase.UNKNOWN
+                lastNonFlightLiveMultiplier = null
                 roundCounter = 0L
                 activeSessionSnapshot = null
                 sessionIntentionallyStopped = false
                 lastLoggedRecoveryKey = null
+                synchronized(timedStateLock) {
+                    timedCashOutSession?.timerJob?.cancel()
+                    timedCashOutSession = null
+                    timedCashOutInvalidatedSignatures.clear()
+                }
                 liveRecordedMultipliers.clear()
                 consumedPatternSignatures.clear()
                 settledBetSignatures.clear()
@@ -735,6 +795,8 @@ class AutomationEngine(
                     currentStake = cfg.baseStake,
                     afterLossMode = cfg.afterLoss,
                     targetMultiplier = cfg.cashOutTarget.coerceAtLeast(1.01),
+                    timedAutoCashOutEnabled = cfg.timedAutoCashOutEnabled,
+                    timedAutoCashOutSeconds = cfg.timedAutoCashOutSeconds,
                     betTargetSummary = "Drag BET hand onto game Bet button"
                 )
             }
@@ -742,6 +804,7 @@ class AutomationEngine(
     }
 
     private fun releaseBetLock() {
+        invalidateTimedCashOut("Bet lock released", markSignatureInvalid = true)
         activeBet = null
         lockedRoundKey = null
         lockedAtMs = 0L
@@ -1253,8 +1316,18 @@ class AutomationEngine(
                 }
             }
         }
+        reconcileTimedCashOutForMap(
+            map = map,
+            config = config,
+            recoveryEval = recoveryEval,
+            crashUpdate = crashUpdate
+        )
+
         if (effectiveGameValid) {
             previousPhase = map.phase
+            if (map.phase != GamePhase.IN_FLIGHT) {
+                lastNonFlightLiveMultiplier = map.liveMultiplier
+            }
         }
 
         val recentRounds = repository.getRecentRounds()
@@ -1384,7 +1457,7 @@ class AutomationEngine(
                 monitoredCrashCount = crashUpdate.monitoredCrashCount,
                 monitorStatusLabel = monitorLabel,
                 handState = handState,
-                handStatusText = handStatusText,
+                handStatusText = if (it.handAction == BetHandAction.TIMED_CASHOUT && isBetActionPending) "Cash Out" else handStatusText,
                 lastRoundId = if (crashUpdate.newCrashMultipliers.isNotEmpty()) {
                     "R-$roundCounter"
                 } else {
@@ -1397,6 +1470,8 @@ class AutomationEngine(
                 activeStrategyName = evalResult.primaryProgress.ruleName,
                 recoveryState = nextRecoveryState,
                 recoveryStatusMessage = nextRecoveryMsg,
+                timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                timedAutoCashOutSeconds = config.timedAutoCashOutSeconds,
                 statusLine = nextStatusLine
             )
         }
@@ -1511,6 +1586,7 @@ class AutomationEngine(
 
                 if (result.confirmed) {
                     val placedAt = System.currentTimeMillis()
+                    invalidateTimedCashOut("New bet confirmed for round", markSignatureInvalid = false)
                     if (effectiveProgress.triggerSignature.isNotBlank()) {
                         consumedPatternSignatures.add(effectiveProgress.triggerSignature)
                         repository.saveConsumedTriggerSignature(effectiveProgress.triggerSignature)
@@ -1522,8 +1598,8 @@ class AutomationEngine(
                         strategyName = decision.triggeredRuleName,
                         placedAtMs = placedAt,
                         balanceBeforeBet = balanceBefore,
-                        autoCashOutStateAtBet = map.autoCashOutState,
-                        autoCashOutTargetAtBet = map.autoCashOutTarget
+                        autoCashOutStateAtBet = result.verifiedAutoCashOutState,
+                        autoCashOutTargetAtBet = result.verifiedAutoCashOutTarget
                     )
                     pendingSettlementBet = null
                     lockedRoundKey = roundKey
@@ -1535,6 +1611,7 @@ class AutomationEngine(
                         it.copy(
                             handState = FloatingHandState.LOCKED,
                             handStatusText = "Locked",
+                            handAction = BetHandAction.BET,
                             statusLine = "Bet placed ${StakeCalculator.formatStake(stake)}"
                         )
                     }
@@ -1599,15 +1676,11 @@ class AutomationEngine(
 
     private fun enrichBetWithScreenEvidence(bet: ActiveBetRecord?, map: ScreenMap): ActiveBetRecord? {
         if (bet == null) return null
-        val updatedState = if (map.autoCashOutState != SwitchState.UNREADABLE) map.autoCashOutState else bet.autoCashOutStateAtBet
-        val updatedTarget = map.autoCashOutTarget ?: bet.autoCashOutTargetAtBet
         val updatedCashMult = map.cashedOutMultiplier ?: bet.observedCashOutMultiplier
         val updatedWinAmt = map.winBannerAmount ?: bet.observedWinAmount
         val updatedBal = map.balance ?: bet.latestObservedBalance
         val updatedAfterConfirm = bet.balanceAfterConfirm ?: if (map.cancelButton != null && map.balance != null) map.balance else null
         return bet.copy(
-            autoCashOutStateAtBet = updatedState,
-            autoCashOutTargetAtBet = updatedTarget,
             observedCashOutMultiplier = updatedCashMult,
             observedWinAmount = updatedWinAmt,
             latestObservedBalance = updatedBal,
@@ -1658,9 +1731,7 @@ class AutomationEngine(
                 reason = "Verified win banner +${StakeCalculator.formatStake(profit)}"
             )
         }
-        if (autoState == SwitchState.ON && autoTarget != null &&
-            kotlin.math.abs(autoTarget - bet.targetMultiplier) <= 0.05
-        ) {
+        if (autoState == SwitchState.ON && autoTarget != null && autoTarget >= 1.01) {
             val won = crashMult >= autoTarget
             val profit = if (won) bet.stake * (autoTarget - 1.0) else -bet.stake
             return VerifiedSettlementOutcome(
@@ -1740,6 +1811,7 @@ class AutomationEngine(
         val roundSig = bet?.roundSignature ?: "OBS-$roundCounter"
 
         if (hasConfirmedBet) {
+            invalidateTimedCashOut("Round crash/settlement arrived", markSignatureInvalid = true)
             if (roundSig in settledBetSignatures) {
                 releaseBetLock()
                 pendingSettlementBet = null
@@ -2096,6 +2168,397 @@ class AutomationEngine(
         observedWinAmount = observedWinAmount,
         latestObservedBalance = latestObservedBalance
     )
+
+    private fun reconcileTimedCashOutForMap(
+        map: ScreenMap,
+        config: StrategyConfig,
+        recoveryEval: RecoveryEvaluation?,
+        crashUpdate: CrashMonitorUpdate
+    ) {
+        val currentBet = activeBet
+        if (currentBet == null) {
+            invalidateTimedCashOut("No active bet", markSignatureInvalid = false)
+            return
+        }
+        val sig = currentBet.roundSignature
+        if (sig in settledBetSignatures || sig in timedCashOutInvalidatedSignatures) {
+            invalidateTimedCashOut("Bet already settled or invalidated", markSignatureInvalid = false)
+            return
+        }
+        if (!config.timedAutoCashOutEnabled) {
+            invalidateTimedCashOut("Timed Auto Cashout disabled", markSignatureInvalid = false)
+            return
+        }
+        if (!_state.value.isRunning || sessionIntentionallyStopped || activeSessionSnapshot?.sessionActive == false) {
+            invalidateTimedCashOut("Automation session inactive", markSignatureInvalid = true)
+            return
+        }
+        if (!map.gameWindowFound ||
+            recoveryEval?.pauseCrashTracking == true ||
+            recoveryEval?.recoveryState?.isInRecoveryFlow == true ||
+            recoveryEval?.justRecoveredGame == true
+        ) {
+            invalidateTimedCashOut("Game missing or in recovery flow", markSignatureInvalid = true)
+            return
+        }
+        val snap = activeSessionSnapshot
+        if (snap != null && snap.hasIdentifiedGameAndPlatform &&
+            (!recoveryManager.isSameBettingPlatform(snap, map) || recoveryManager.isWrongGameActive(snap, map))
+        ) {
+            invalidateTimedCashOut("Platform or game changed", markSignatureInvalid = true)
+            return
+        }
+        if (map.phase == GamePhase.CRASHED ||
+            crashUpdate.newCrashMultipliers.isNotEmpty() ||
+            map.phase == GamePhase.BETTING_OPEN
+        ) {
+            invalidateTimedCashOut("Round ended or crashed", markSignatureInvalid = true)
+            return
+        }
+        if (map.cashedOutMultiplier != null ||
+            map.winBannerAmount != null ||
+            currentBet.observedCashOutMultiplier != null ||
+            currentBet.observedWinAmount != null
+        ) {
+            invalidateTimedCashOut("Bet already cashed out", markSignatureInvalid = true)
+            return
+        }
+        if (map.phase != GamePhase.IN_FLIGHT) {
+            if (timedCashOutSession?.flightUpwardConfirmed == true) {
+                invalidateTimedCashOut("Round no longer in flight", markSignatureInvalid = true)
+            }
+            return
+        }
+
+        // Prevent conflicting click if game's built-in Auto Cash Out target has already been reached
+        if (map.autoCashOutState == SwitchState.ON) {
+            val builtInTarget = map.autoCashOutTarget
+                ?: config.gameAutoCashOutTarget.takeIf { config.gameAutoCashOutEnabled }
+            val live = map.liveMultiplier
+            if (builtInTarget != null && live != null && live >= builtInTarget - 0.02) {
+                invalidateTimedCashOut("Built-in Auto Cash Out target reached", markSignatureInvalid = true)
+                return
+            }
+        }
+
+        val currentRoundKey = computeRoundKey(map)
+        if (currentRoundKey != sig) {
+            invalidateTimedCashOut("Round identifier changed", markSignatureInvalid = true)
+            return
+        }
+
+        val configuredDelayMs = (config.timedAutoCashOutSeconds.coerceIn(0.5, 300.0) * 1000.0).toLong()
+        val liveMult = map.liveMultiplier?.takeIf { it.isFinite() }
+
+        var shouldLaunchNow: String? = null
+        var armedMessage: String? = null
+
+        synchronized(timedStateLock) {
+            val existing = timedCashOutSession
+            if (existing != null && existing.roundSignature != sig) {
+                existing.invalidated = true
+                existing.invalidatedReason = "New bet / round replaced previous timer"
+                existing.timerJob?.cancel()
+                timedCashOutSession = null
+            } else if (existing != null &&
+                (!map.packageName.equals(existing.platformPackage, ignoreCase = true) ||
+                    isTimedSessionGameChanged(existing, map))
+            ) {
+                existing.invalidated = true
+                existing.invalidatedReason = "Platform or game changed mid-round"
+                existing.timerJob?.cancel()
+                timedCashOutInvalidatedSignatures.add(sig)
+                timedCashOutSession = null
+                return
+            }
+
+            val currentSession = timedCashOutSession
+            if (currentSession != null) {
+                if (currentSession.invalidated || currentSession.cashOutRequested) return
+                if (currentSession.sawCashOutButtonVisible && map.cashOutButton == null) {
+                    currentSession.invalidated = true
+                    currentSession.invalidatedReason = "Cash Out control disappeared mid-flight"
+                    currentSession.timerJob?.cancel()
+                    timedCashOutInvalidatedSignatures.add(sig)
+                    timedCashOutSession = null
+                    return
+                }
+            }
+
+            val session = timedCashOutSession ?: TimedCashOutSession(
+                betId = "${sig}_${currentBet.placedAtMs}",
+                roundSignature = sig,
+                roundKey = currentRoundKey,
+                platformPackage = map.packageName,
+                gameId = map.detectedGameId?.takeIf { it.isNotBlank() },
+                gameName = map.gameName,
+                configuredDelayMs = configuredDelayMs
+            ).also { timedCashOutSession = it }
+
+            if (map.cashOutButton != null) {
+                session.sawCashOutButtonVisible = true
+            }
+
+            if (liveMult == null) return
+
+            if (!session.flightUpwardConfirmed) {
+                if (liveMult == null) return
+                val prev = session.previousValidMultiplier
+                val nonFlightPrev = lastNonFlightLiveMultiplier
+                val matchesStaleNonFlight = nonFlightPrev != null &&
+                    kotlin.math.abs(liveMult - nonFlightPrev) < 0.005
+                val matchesLastCrash = map.lastCrashMultiplier != null &&
+                    kotlin.math.abs(liveMult - map.lastCrashMultiplier) < 0.005
+
+                if (prev == null) {
+                    session.previousValidMultiplier = liveMult
+                } else if (liveMult > prev + 0.0005 && liveMult > 1.001 && !matchesStaleNonFlight && !matchesLastCrash) {
+                    session.flightUpwardConfirmed = true
+                } else {
+                    session.previousValidMultiplier = liveMult
+                }
+
+                if (session.flightUpwardConfirmed) {
+                    val startElapsed = elapsedRealtimeProvider()
+                    session.startedElapsedMs = startElapsed
+                    lastNonFlightLiveMultiplier = null
+                    session.timerJob = launchTimedCashOutCountdown(session)
+                    armedMessage = "Timed Auto Cashout armed (${formatTimedSeconds(config.timedAutoCashOutSeconds)}s at ${StakeCalculator.formatStake(liveMult)}x)"
+                }
+            } else {
+                val startElapsed = session.startedElapsedMs ?: return
+                if (!session.dispatchAttempted &&
+                    elapsedRealtimeProvider() >= startElapsed + session.configuredDelayMs
+                ) {
+                    shouldLaunchNow = session.betId
+                }
+            }
+        }
+
+        val armedMsg = armedMessage
+        if (armedMsg != null) {
+            scope.launch {
+                repository.log(LogCategory.DETECTION, armedMsg)
+            }
+        }
+        val immediateBetId = shouldLaunchNow
+        if (immediateBetId != null) {
+            scope.launch {
+                executeTimedCashOutIfValid(immediateBetId)
+            }
+        }
+    }
+
+    private fun launchTimedCashOutCountdown(session: TimedCashOutSession): kotlinx.coroutines.Job {
+        val betId = session.betId
+        val startElapsed = session.startedElapsedMs ?: elapsedRealtimeProvider()
+        val targetElapsed = startElapsed + session.configuredDelayMs
+        return scope.launch {
+            while (true) {
+                val cancelledOrDone = synchronized(timedStateLock) {
+                    val cur = timedCashOutSession
+                    cur == null || cur.betId != betId || cur.invalidated || cur.cashOutRequested || cur.dispatchAttempted
+                }
+                if (cancelledOrDone) return@launch
+                val beforeClock = elapsedRealtimeProvider()
+                val remaining = targetElapsed - beforeClock
+                if (remaining <= 0L) break
+                kotlinx.coroutines.delay(remaining)
+                if (elapsedRealtimeProvider() == beforeClock) {
+                    break
+                }
+            }
+            executeTimedCashOutIfValid(betId)
+        }
+    }
+
+    private suspend fun executeTimedCashOutIfValid(expectedBetId: String) {
+        val claimedSession = synchronized(timedStateLock) {
+            val s = timedCashOutSession ?: return@synchronized null
+            if (s.betId != expectedBetId || s.invalidated || !s.flightUpwardConfirmed || s.cashOutRequested || s.dispatchAttempted) {
+                return@synchronized null
+            }
+            val startedAt = s.startedElapsedMs ?: return@synchronized null
+            if (elapsedRealtimeProvider() < startedAt + s.configuredDelayMs) {
+                return@synchronized null
+            }
+            s.dispatchAttempted = true
+            s
+        } ?: return
+
+        val config = repository.getConfig()
+        if (!config.timedAutoCashOutEnabled) {
+            invalidateTimedCashOut("Timed Auto Cashout disabled before execution", markSignatureInvalid = false)
+            return
+        }
+        if (!_state.value.isRunning || sessionIntentionallyStopped ||
+            activeSessionSnapshot?.sessionActive == false || hasActiveRecoveryFlow()
+        ) {
+            invalidateTimedCashOut("Session inactive or recovering before timed cashout", markSignatureInvalid = true)
+            return
+        }
+
+        val currentScheduler = scheduler
+        val currentDriver = driver
+        if (currentScheduler == null || currentDriver == null) {
+            invalidateTimedCashOut("Accessibility service disconnected", markSignatureInvalid = true)
+            return
+        }
+
+        // Reconcile latest screen state before acquiring the shared BET HAND execution lock
+        val targetPanel = calibratedBetBounds ?: calibratedHandBounds
+        val freshMap = currentScheduler.runScan(ScanReason.CONTEXT_CHANGE_S5, targetPanel)
+        processScreenMap(freshMap, allowAutoBet = false)
+
+        if (!sequenceMutex.tryLock()) {
+            invalidateTimedCashOut("BET hand busy; competing timed cashout rejected", markSignatureInvalid = true)
+            repository.log(LogCategory.SKIP, "Timed Cash Out skipped: BET hand busy with another action")
+            return
+        }
+
+        try {
+            val latestConfig = repository.getConfig()
+            val currentBet = activeBet
+            val stillValid = synchronized(timedStateLock) {
+                val cur = timedCashOutSession
+                cur != null &&
+                    cur.betId == expectedBetId &&
+                    !cur.invalidated &&
+                    !cur.cashOutRequested
+            }
+            val snap = activeSessionSnapshot
+            val platformOk = freshMap.gameWindowFound &&
+                freshMap.packageName.equals(claimedSession.platformPackage, ignoreCase = true) &&
+                !isTimedSessionGameChanged(claimedSession, freshMap) &&
+                (snap == null || !snap.hasIdentifiedGameAndPlatform ||
+                    (recoveryManager.isSameBettingPlatform(snap, freshMap) && !recoveryManager.isWrongGameActive(snap, freshMap)))
+            val sameRoundInFlight = freshMap.phase == GamePhase.IN_FLIGHT &&
+                computeRoundKey(freshMap) == claimedSession.roundKey
+            val betMatches = currentBet != null &&
+                currentBet.roundSignature == claimedSession.roundSignature &&
+                currentBet.roundSignature !in settledBetSignatures &&
+                currentBet.roundSignature !in timedCashOutInvalidatedSignatures
+            val notAlreadyCashedOut = freshMap.cashedOutMultiplier == null &&
+                freshMap.winBannerAmount == null &&
+                currentBet?.observedCashOutMultiplier == null &&
+                currentBet?.observedWinAmount == null
+            val autoCashOutAlreadyHit = freshMap.autoCashOutState == SwitchState.ON && run {
+                val autoTarget = freshMap.autoCashOutTarget
+                    ?: latestConfig.gameAutoCashOutTarget.takeIf { latestConfig.gameAutoCashOutEnabled }
+                val live = freshMap.liveMultiplier
+                autoTarget != null && live != null && live >= autoTarget - 0.02
+            }
+            val cashOutBtn = freshMap.cashOutButton?.takeIf {
+                it.isVisible && it.isEnabled && !it.bounds.isEmpty &&
+                    (it.isClickable || it.className.contains("Button", ignoreCase = true))
+            }
+
+            if (!stillValid ||
+                !latestConfig.timedAutoCashOutEnabled ||
+                !_state.value.isRunning ||
+                sessionIntentionallyStopped ||
+                activeSessionSnapshot?.sessionActive == false ||
+                hasActiveRecoveryFlow() ||
+                !platformOk ||
+                !sameRoundInFlight ||
+                !betMatches ||
+                !notAlreadyCashedOut ||
+                autoCashOutAlreadyHit ||
+                isBetActionPending ||
+                cashOutBtn == null
+            ) {
+                invalidateTimedCashOut("Timed Cash Out validation failed at expiry", markSignatureInvalid = true)
+                return
+            }
+
+            val claimedForClick = synchronized(timedStateLock) {
+                val cur = timedCashOutSession
+                if (cur != null && cur.betId == expectedBetId && !cur.invalidated && !cur.cashOutRequested) {
+                    cur.cashOutRequested = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!claimedForClick) return
+
+            isBetActionPending = true
+            try {
+                _state.update {
+                    it.copy(
+                        handAction = BetHandAction.TIMED_CASHOUT,
+                        handStatusText = "Cash Out"
+                    )
+                }
+                val clickResult = currentDriver.clickCashOutTarget(cashOutBtn)
+                val secLabel = formatTimedSeconds(latestConfig.timedAutoCashOutSeconds)
+                val multLabel = freshMap.liveMultiplier?.let { "${StakeCalculator.formatStake(it)}x" } ?: "in-flight"
+                if (clickResult.isProceedable) {
+                    repository.log(
+                        LogCategory.BET,
+                        "Timed Cash Out requested via BET hand (${secLabel}s)",
+                        "Multiplier=$multLabel · method=${clickResult.outcome}"
+                    )
+                    _state.update {
+                        it.copy(statusLine = "Timed Cash Out requested (${secLabel}s)")
+                    }
+                } else {
+                    repository.log(
+                        LogCategory.SKIP,
+                        "Timed Cash Out tap rejected: ${clickResult.reason}",
+                        "Multiplier=$multLabel"
+                    )
+                    _state.update {
+                        it.copy(statusLine = "Timed Cash Out skipped: ${clickResult.reason}")
+                    }
+                }
+            } finally {
+                isBetActionPending = false
+                _state.update {
+                    it.copy(
+                        handAction = BetHandAction.BET,
+                        handStatusText = if (activeBet != null) "Locked" else "Waiting"
+                    )
+                }
+            }
+        } finally {
+            sequenceMutex.unlock()
+        }
+    }
+
+    private fun invalidateTimedCashOut(reason: String, markSignatureInvalid: Boolean = true) {
+        synchronized(timedStateLock) {
+            val cur = timedCashOutSession
+            if (cur != null) {
+                cur.invalidated = true
+                cur.invalidatedReason = reason
+                cur.timerJob?.cancel()
+                if (markSignatureInvalid) {
+                    timedCashOutInvalidatedSignatures.add(cur.roundSignature)
+                }
+                timedCashOutSession = null
+            } else if (markSignatureInvalid) {
+                activeBet?.roundSignature?.let { timedCashOutInvalidatedSignatures.add(it) }
+            }
+        }
+    }
+
+    private fun isTimedSessionGameChanged(session: TimedCashOutSession, map: ScreenMap): Boolean {
+        val sId = session.gameId?.trim()?.lowercase()
+        val mId = map.detectedGameId?.trim()?.lowercase()
+        if (!sId.isNullOrBlank() && sId != "unknown" && !mId.isNullOrBlank() && mId != "unknown" && sId != mId) {
+            return true
+        }
+        val sName = session.gameName.trim()
+        val mName = map.gameName.trim()
+        return sName.isNotBlank() && mName.isNotBlank() &&
+            !sName.equals("Crash Game", ignoreCase = true) &&
+            !mName.equals("Crash Game", ignoreCase = true) &&
+            !sName.equals(mName, ignoreCase = true)
+    }
+
+    private fun formatTimedSeconds(seconds: Double): String =
+        if (seconds % 1.0 == 0.0) seconds.toInt().toString() else seconds.toString()
 
     private fun PersistedBetSnapshot.toActiveBetRecord(): ActiveBetRecord = ActiveBetRecord(
         roundSignature = roundSignature,

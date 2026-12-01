@@ -121,6 +121,7 @@ data class ScreenMap(
     val ribbonChipColors: List<String> = emptyList(),
     val betButton: UiTarget? = null,
     val cancelButton: UiTarget? = null,
+    val cashOutButton: UiTarget? = null,
     val stakeField: UiTarget? = null,
     val stakeMinusButton: UiTarget? = null,
     val stakePlusButton: UiTarget? = null,
@@ -131,6 +132,8 @@ data class ScreenMap(
     val hasImeWindow: Boolean = false,
     val autoCashOutState: SwitchState = SwitchState.UNREADABLE,
     val autoCashOutTarget: Double? = null,
+    val autoCashOutSwitchTarget: UiTarget? = null,
+    val autoCashOutTargetField: UiTarget? = null,
     val cashedOutMultiplier: Double? = null,
     val winBannerAmount: Double? = null,
     val conflictReason: String? = null,
@@ -143,7 +146,7 @@ data class ScreenMap(
 ) {
     val gameWindowFound: Boolean
         get() = packageName.isNotBlank() &&
-            (betButton != null || cancelButton != null ||
+            (betButton != null || cancelButton != null || cashOutButton != null ||
                 stakeField != null || liveMultiplier != null ||
                 ribbonMultipliers.isNotEmpty() || phase != GamePhase.UNKNOWN)
 

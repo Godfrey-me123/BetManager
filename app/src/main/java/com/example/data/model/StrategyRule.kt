@@ -27,4 +27,7 @@ data class StrategyRule(
     val cooldownSeconds: Int = 0,
     val lastTriggeredAtMs: Long = 0L,
     val priority: Int = 0
-)
+) {
+    fun continuousRecoveryTarget(): ContinuousRecoveryStrategyId? = ContinuousRecoveryTargets.resolve(this)
+    fun continuousRecoveryTargetId(): String? = ContinuousRecoveryTargets.resolveId(this)
+}
