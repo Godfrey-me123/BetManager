@@ -143,13 +143,15 @@ class PatternDetectionEngine {
         val reached = streak >= required
         val approaching = !reached && required >= 2 && streak == required - 1
         val lastRec = scopedRecords.last()
+        val effectiveStartKey = if (reached && required == 1) lastRec.dedupKey else streakStartKey
+        val effectiveStartTs = if (reached && required == 1) lastRec.crashTimestamp else streakStartTs
         return PatternConditionProgress(
             matchedCount = streak,
             requiredCount = required,
             isApproaching = approaching,
             isReached = reached,
-            streakStartKey = streakStartKey,
-            streakStartTimestampMs = streakStartTs,
+            streakStartKey = effectiveStartKey,
+            streakStartTimestampMs = effectiveStartTs,
             lastEvaluatedRecordKey = lastRec.dedupKey,
             lastEvaluatedMultiplier = lastRec.multiplier
         )
@@ -460,7 +462,13 @@ class PatternDetectionEngine {
             }
 
             val latest = gameScoped.last()
-            if (strategy.lastEvaluatedRecordKey == latest.dedupKey) {
+            val needsTimeReeval = (strategy.waitingPeriodSeconds > 0 && !strategy.currentlyReached) ||
+                (strategy.currentlyReached &&
+                    strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
+                    strategy.repeatCooldownMinutes > 0 &&
+                    strategy.lastNotifiedAtMs > 0L &&
+                    (nowMs - strategy.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L)
+            if (strategy.lastEvaluatedRecordKey == latest.dedupKey && !needsTimeReeval) {
                 updatedStrategies.add(strategy)
                 continue
             }
@@ -491,7 +499,11 @@ class PatternDetectionEngine {
                 if (exactReached && exactTailWindow != null) {
                     val anchor = exactTailWindow.first()
                     val occKey = "aboveBelow_${strategy.id}_${latest.gameId}_${anchor.dedupKey}"
-                    if (strategy.lastTriggeredOccurrenceKey != occKey) {
+                    val cooldownRepeat = strategy.lastTriggeredOccurrenceKey == occKey &&
+                        strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
+                        strategy.repeatCooldownMinutes > 0 &&
+                        (nowMs - strategy.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L
+                    if (strategy.lastTriggeredOccurrenceKey != occKey || cooldownRepeat) {
                         val opAbove = if (strategy.inclusiveBounds) ">=" else ">"
                         val opBelow = if (strategy.inclusiveBounds) "<=" else "<"
                         val desc = "${aboveN}x $opAbove ${formatMultiplier(strategy.aboveThresholdX)} then ${belowM}x $opBelow ${formatMultiplier(strategy.belowThresholdY)}"
@@ -638,6 +650,12 @@ class PatternDetectionEngine {
 
                     val reached = streak >= requiredCount
                     val approaching = !reached && requiredCount >= 2 && streak == requiredCount - 1
+                    val effectiveAnchor = if (requiredCount == 1) latest else (startRec ?: latest)
+                    val waitingSatisfied = if (strategy.waitingPeriodSeconds <= 0) {
+                        true
+                    } else {
+                        (nowMs - effectiveAnchor.crashTimestamp) >= strategy.waitingPeriodSeconds * 1000L
+                    }
                     safeLogD("Eval '${strategy.name}': latest=${formatMultiplier(latest.multiplier)} (${latest.colorCategory.displayName}), rule='${cond?.summaryText() ?: strategy.summaryDescription()}', streak=$streak/$requiredCount, reached=$reached")
                     var nextStrat = strategy.copy(lastEvaluatedRecordKey = latest.dedupKey)
 
@@ -650,9 +668,13 @@ class PatternDetectionEngine {
                             }
                     } ?: "${if (strategy.inclusiveBounds) "<=" else "<"} ${String.format(Locale.US, "%.2fx", th)}"
 
-                    if (reached) {
-                        val occKey = "stratA_${strategy.id}_${latest.gameId}_${startRec?.dedupKey ?: latest.dedupKey}"
-                        if (strategy.lastTriggeredOccurrenceKey != occKey) {
+                    if (reached && waitingSatisfied) {
+                        val occKey = "stratA_${strategy.id}_${latest.gameId}_${effectiveAnchor.dedupKey}"
+                        val cooldownRepeat = strategy.lastTriggeredOccurrenceKey == occKey &&
+                            strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
+                            strategy.repeatCooldownMinutes > 0 &&
+                            (nowMs - strategy.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L
+                        if (strategy.lastTriggeredOccurrenceKey != occKey || cooldownRepeat) {
                             val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(latest.crashTimestamp)
                             occurrences.add(
                                 com.example.data.model.PatternOccurrenceRecord(
@@ -865,7 +887,11 @@ class PatternDetectionEngine {
                         val anchor = matchedSlice.first()
                         val occKey = "stratC_${strategy.id}_${latest.gameId}_${anchor.dedupKey}_${latest.dedupKey}"
                         safeLogD("Color pattern REACHED '${strategy.name}': latest=${formatMultiplier(latest.multiplier)} (${latest.colorCategory.displayName} ${latest.detectedColorHex}), mode=$matchModeLabel")
-                        if (strategy.lastTriggeredOccurrenceKey != occKey) {
+                        val cooldownRepeat = strategy.lastTriggeredOccurrenceKey == occKey &&
+                            strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
+                            strategy.repeatCooldownMinutes > 0 &&
+                            (nowMs - strategy.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L
+                        if (strategy.lastTriggeredOccurrenceKey != occKey || cooldownRepeat) {
                             val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(latest.crashTimestamp)
                             val seqDesc = targetColors.mapIndexed { idx, c ->
                                 hexFilters.getOrNull(idx)?.takeIf { !it.equals("ANY", true) } ?: (c?.displayName ?: "ANY")

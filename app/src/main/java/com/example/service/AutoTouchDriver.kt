@@ -389,10 +389,16 @@ class AndroidAccessibilityPlatform(
 class AutoTouchDriver(
     private val platform: DriverPlatform
 ) {
-    private var lastTapX: Float = Float.NaN
-    private var lastTapY: Float = Float.NaN
-    private var lastTapTimeMs: Long = 0L
+    private data class TapStamp(val x: Float, val y: Float, val timeMs: Long)
+    private val tapLock = Any()
+    private val lastTapByGroup = mutableMapOf<String, TapStamp>()
     private val gestureMutex = kotlinx.coroutines.sync.Mutex()
+
+    fun clearDebounceGroup(group: String = "bet") {
+        synchronized(tapLock) {
+            lastTapByGroup.remove(group)
+        }
+    }
 
     /** Detects a Bet button & paired stake box underneath the dragged BET hand. */
     suspend fun detectBetTargetAt(handBounds: RectBounds): DetectedHandTarget? =
@@ -427,14 +433,16 @@ class AutoTouchDriver(
         x: Float,
         y: Float,
         allowDebounceSkip: Boolean = true,
-        debounceMs: Long = 220L
+        debounceMs: Long = 220L,
+        debounceGroup: String = "default"
     ): ClickResult {
         val now = platform.currentTimeMs()
+        val prevTap = synchronized(tapLock) { lastTapByGroup[debounceGroup] }
         if (allowDebounceSkip &&
-            !lastTapX.isNaN() &&
-            abs(x - lastTapX) <= 3f &&
-            abs(y - lastTapY) <= 3f &&
-            (now - lastTapTimeMs) < debounceMs
+            prevTap != null &&
+            abs(x - prevTap.x) <= 3f &&
+            abs(y - prevTap.y) <= 3f &&
+            (now - prevTap.timeMs) < debounceMs
         ) {
             return ClickResult(ClickOutcome.SKIPPED_DEBOUNCE, "Skipped duplicate same-coordinate tap")
         }
@@ -447,7 +455,7 @@ class AutoTouchDriver(
             }
         }
         return if (tapped) {
-            recordTap(x, y, platform.currentTimeMs())
+            recordTap(x, y, platform.currentTimeMs(), debounceGroup)
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped coordinates (${x.toInt()},${y.toInt()})")
         } else {
             ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled at (${x.toInt()},${y.toInt()})")
@@ -481,7 +489,8 @@ class AutoTouchDriver(
     suspend fun clickTarget(
         target: UiTarget,
         allowDebounceSkip: Boolean = true,
-        debounceMs: Long = 220L
+        debounceMs: Long = 220L,
+        debounceGroup: String = "default"
     ): ClickResult {
         if (!target.isVisible) {
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Target not visible")
@@ -496,12 +505,13 @@ class AutoTouchDriver(
         val cx = target.bounds.centerX
         val cy = target.bounds.centerY
         val now = platform.currentTimeMs()
+        val prevTap = synchronized(tapLock) { lastTapByGroup[debounceGroup] }
 
         if (allowDebounceSkip &&
-            !lastTapX.isNaN() &&
-            abs(cx - lastTapX) <= 3f &&
-            abs(cy - lastTapY) <= 3f &&
-            (now - lastTapTimeMs) < debounceMs
+            prevTap != null &&
+            abs(cx - prevTap.x) <= 3f &&
+            abs(cy - prevTap.y) <= 3f &&
+            (now - prevTap.timeMs) < debounceMs
         ) {
             return ClickResult(ClickOutcome.SKIPPED_DEBOUNCE, "Skipped duplicate same-coordinate tap")
         }
@@ -514,18 +524,18 @@ class AutoTouchDriver(
                 gestureMutex.unlock()
             }
             if (tapped) {
-                recordTap(cx, cy, platform.currentTimeMs())
+                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
                 return ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via real touch (${cx.toInt()},${cy.toInt()})")
             }
             if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
-                recordTap(cx, cy, platform.currentTimeMs())
+                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
                 return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node fallback")
             }
             return ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
         }
 
         if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
-            recordTap(cx, cy, now)
+            recordTap(cx, cy, now, debounceGroup)
             return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node")
         }
 
@@ -536,7 +546,7 @@ class AutoTouchDriver(
             gestureMutex.unlock()
         }
         return if (tapped) {
-            recordTap(cx, cy, platform.currentTimeMs())
+            recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via gesture (${cx.toInt()},${cy.toInt()})")
         } else {
             ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
@@ -561,7 +571,7 @@ class AutoTouchDriver(
         if (!target.isClickable && !target.className.contains("Button", ignoreCase = true)) {
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target is not clickable")
         }
-        return clickTarget(target, allowDebounceSkip = false)
+        return clickTarget(target, allowDebounceSkip = false, debounceGroup = "cashout")
     }
 
     /**
@@ -579,7 +589,8 @@ class AutoTouchDriver(
             return tapCoordinates(
                 x = fallbackBounds.centerX,
                 y = fallbackBounds.centerY,
-                allowDebounceSkip = false
+                allowDebounceSkip = false,
+                debounceGroup = "cashout"
             )
         }
         return ClickResult(ClickOutcome.FAILED, "No Cash Out button or calibrated Cash Out target")
@@ -606,7 +617,7 @@ class AutoTouchDriver(
         var lastShownText = initialTarget.primaryText()
 
         for (attempt in 1..2) {
-            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false)
+            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false, debounceGroup = "field")
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason)
             }
@@ -713,7 +724,7 @@ class AutoTouchDriver(
         }
         val lastShownText = initialTarget.primaryText()
         for (attempt in 1..2) {
-            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false)
+            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false, debounceGroup = "field")
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason)
             }
@@ -870,10 +881,10 @@ class AutoTouchDriver(
         }
     }
 
-    private fun recordTap(x: Float, y: Float, timeMs: Long) {
-        lastTapX = x
-        lastTapY = y
-        lastTapTimeMs = timeMs
+    private fun recordTap(x: Float, y: Float, timeMs: Long, group: String = "default") {
+        synchronized(tapLock) {
+            lastTapByGroup[group] = TapStamp(x, y, timeMs)
+        }
     }
 
     companion object {

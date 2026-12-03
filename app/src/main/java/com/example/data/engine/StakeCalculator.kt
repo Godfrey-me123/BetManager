@@ -1,6 +1,7 @@
 package com.example.data.engine
 
 import com.example.data.model.AfterLossMode
+import kotlin.math.pow
 import kotlin.math.roundToLong
 
 data class StakeProgressionResult(
@@ -33,7 +34,7 @@ object StakeCalculator {
         val winProfit = (actualProfit ?: (safePrev * (targetMultiplier.coerceAtLeast(1.01) - 1.0))).coerceAtLeast(0.0)
 
         val newDeficit = (currentDeficit - winProfit).coerceAtLeast(0.0)
-        val fullyRecovered = newDeficit <= 0.01 || (previousConsecutiveLosses <= 0 && currentDeficit <= 0.01)
+        val fullyRecovered = newDeficit <= 0.01
 
         val nextStake = if (fullyRecovered) {
             if (resetAfterWin) safeBase else safePrev.coerceAtLeast(safeBase)
@@ -43,7 +44,7 @@ object StakeCalculator {
 
         return StakeProgressionResult(
             nextStake = roundCurrency(nextStake),
-            consecutiveLosses = if (fullyRecovered) 0 else previousConsecutiveLosses,
+            consecutiveLosses = if (fullyRecovered) 0 else previousConsecutiveLosses.coerceAtLeast(0),
             shouldStop = false,
             recoveryDeficit = roundCurrency(newDeficit)
         )
@@ -73,9 +74,12 @@ object StakeCalculator {
             )
         }
 
+        val formulaMultiplier = Math.pow(2.0, newLossStreak.toDouble())
+        val formulaDoubleStake = safeBase * formulaMultiplier
+
         val computed = when (mode) {
-            AfterLossMode.DOUBLE -> safePrev * 2.0
-            AfterLossMode.ADD -> safePrev + addAmount.coerceAtLeast(0.0)
+            AfterLossMode.DOUBLE -> maxOf(safePrev * 2.0, formulaDoubleStake)
+            AfterLossMode.ADD -> maxOf(safePrev + addAmount.coerceAtLeast(0.0), safeBase + (newLossStreak * addAmount.coerceAtLeast(0.0)))
             AfterLossMode.KEEP -> safeBase
         }
 

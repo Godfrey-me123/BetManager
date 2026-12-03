@@ -150,7 +150,7 @@ class BetSequence(
             val toggledAutoSwitch = currentAutoState == com.example.service.SwitchState.OFF && autoSwitch != null
             if (toggledAutoSwitch) {
                 onLog(LogCategory.STAKE, "Enabling game Auto Cash Out", "Toggling game auto cash out switch ON")
-                driver.clickTarget(autoSwitch!!, allowDebounceSkip = false)
+                driver.clickTarget(autoSwitch!!, allowDebounceSkip = false, debounceGroup = "field")
                 delay(120L)
             }
             val postSwitchScan = if (toggledAutoSwitch && !budgetExpired()) {
@@ -351,7 +351,12 @@ class BetSequence(
         if (freshBtnLower.contains("cancel") || freshBtnLower.contains("cash")) {
             return abort(stake, "Bet button already switched to '${freshBetButton.primaryText()}'", LogCategory.SKIP, freshStakeReadBack)
         }
-        val tapResult = driver.clickTarget(freshBetButton, allowDebounceSkip = true, debounceMs = 1500L)
+        val tapResult = driver.clickTarget(
+            freshBetButton,
+            allowDebounceSkip = true,
+            debounceMs = 400L,
+            debounceGroup = "bet"
+        )
         if (!tapResult.isProceedable) {
             return abort(stake, "Bet tap failed: ${tapResult.reason}", LogCategory.ERROR, freshStakeReadBack)
         }
@@ -382,21 +387,33 @@ class BetSequence(
         var timedOutStageOut = false
         for (poll in 1..13) {
             delay(100L)
-            val confirmScan = scheduler.runScan(
+            val skipOcrThisPoll = poll < 7
+            var confirmScan = scheduler.runScan(
                 reason = ScanReason.CONFIRM_S3,
                 preferredBetPanelBounds = preferredBetBounds,
-                skipOcr = poll < 7
+                skipOcr = skipOcrThisPoll
             )
-            val balanceDeducted = scan.balance != null && confirmScan.balance != null &&
+            var balanceDeducted = scan.balance != null && confirmScan.balance != null &&
                 (scan.balance - confirmScan.balance) >= stake * 0.90
             if (confirmScan.cancelButton != null || confirmScan.cashOutButton != null || balanceDeducted) {
                 confirmed = true
                 break
             }
-            val stageOutInFlight = confirmScan.phase == GamePhase.IN_FLIGHT &&
-                confirmScan.cancelButton == null &&
-                confirmScan.cashOutButton == null &&
-                !balanceDeducted
+            var stageOutInFlight = confirmScan.phase == GamePhase.IN_FLIGHT
+            if (stageOutInFlight && poll >= 2 && skipOcrThisPoll) {
+                confirmScan = scheduler.runScan(
+                    reason = ScanReason.CONFIRM_S3,
+                    preferredBetPanelBounds = preferredBetBounds,
+                    skipOcr = false
+                )
+                balanceDeducted = scan.balance != null && confirmScan.balance != null &&
+                    (scan.balance - confirmScan.balance) >= stake * 0.90
+                if (confirmScan.cancelButton != null || confirmScan.cashOutButton != null || balanceDeducted) {
+                    confirmed = true
+                    break
+                }
+                stageOutInFlight = confirmScan.phase == GamePhase.IN_FLIGHT
+            }
             if (stageOutInFlight && poll >= 2) {
                 timedOutStageOut = true
                 break

@@ -38,14 +38,18 @@ class CrashMonitorTracker {
     private var baselineRibbon: List<Double> = emptyList()
     private var previousPhase: GamePhase = GamePhase.UNKNOWN
     private var pendingCrashFromBanner: Double? = null
+    private var pendingBannerAwaitingRibbon: Boolean = false
+    private var sawFlightSinceLastRecordedCrash: Boolean = false
     private var lastBannerCrashRecordedAtMs: Long = 0L
     private var initialBannerObserved: Boolean = false
     private var lastRecordedCrash: Double? = null
     private var lastRecordedAtMs: Long = 0L
 
-    /** A round lasts several seconds; the same value recorded again within this window is the same crash. */
+    /** A round lasts several seconds; the same value recorded again without an intervening flight is the same crash. */
     private fun isDuplicateRecord(value: Double, nowMs: Long): Boolean =
-        lastRecordedCrash != null && abs(lastRecordedCrash!! - value) < 0.009 &&
+        !sawFlightSinceLastRecordedCrash &&
+            lastRecordedCrash != null &&
+            abs(lastRecordedCrash!! - value) < 0.009 &&
             (nowMs - lastRecordedAtMs) in 0..DUPLICATE_WINDOW_MS
 
     fun resetSession() {
@@ -57,6 +61,8 @@ class CrashMonitorTracker {
         baselineRibbon = emptyList()
         previousPhase = GamePhase.UNKNOWN
         pendingCrashFromBanner = null
+        pendingBannerAwaitingRibbon = false
+        sawFlightSinceLastRecordedCrash = false
         lastBannerCrashRecordedAtMs = 0L
         initialBannerObserved = false
     }
@@ -111,11 +117,12 @@ class CrashMonitorTracker {
                         val chronologicalNew = currentRibbon.take(shiftResult.shift).reversed()
                         baselineRibbon = currentRibbon
                         val pending = pendingCrashFromBanner
-                        val withinWindow = pending != null && (nowMs - lastBannerCrashRecordedAtMs) < 30_000L
+                        val withinWindow = pendingBannerAwaitingRibbon &&
+                            pending != null &&
+                            (nowMs - lastBannerCrashRecordedAtMs) in 0L..30_000L
                         var consumedPending = false
 
                         for (crashMult in chronologicalNew) {
-                            if (isDuplicateRecord(crashMult, nowMs)) continue
                             if (withinWindow && !consumedPending && pending != null && abs(pending - crashMult) < 0.009) {
                                 consumedPending = true
                                 continue
@@ -123,17 +130,20 @@ class CrashMonitorTracker {
                             newlyRecorded += crashMult
                             lastRecordedCrash = crashMult
                             lastRecordedAtMs = nowMs
+                            sawFlightSinceLastRecordedCrash = false
                             monitoredCrashCount++
                             latestCrashMultiplier = crashMult
                             status = CrashMonitorStatus.TRACKING_LIVE
                         }
                         if (consumedPending || !withinWindow) {
                             pendingCrashFromBanner = null
+                            pendingBannerAwaitingRibbon = false
                         }
                         if (newlyRecorded.isNotEmpty()) {
                             summary = "Recorded ${newlyRecorded.size} crash(es), latest ${formatMult(newlyRecorded.last())}x"
                             pendingCrashFromBanner = bannerCrash?.takeIf { approxEq(it, newlyRecorded.last()) } ?: newlyRecorded.last()
                             lastBannerCrashRecordedAtMs = nowMs
+                            pendingBannerAwaitingRibbon = false
                         }
                         latestCrashMultiplier = currentRibbon.first()
                     }
@@ -148,35 +158,45 @@ class CrashMonitorTracker {
             if (bannerCrash != null) {
                 // First crash-banner observation is a baseline only — not automatically a new crash
                 pendingCrashFromBanner = bannerCrash
+                pendingBannerAwaitingRibbon = false
                 lastBannerCrashRecordedAtMs = nowMs
                 latestCrashMultiplier = bannerCrash
             }
+            if (map.phase == GamePhase.IN_FLIGHT) {
+                sawFlightSinceLastRecordedCrash = true
+            }
         } else {
-            val isCrashTransition = map.phase == GamePhase.CRASHED ||
-                (previousPhase == GamePhase.IN_FLIGHT && map.phase == GamePhase.BETTING_OPEN)
-
-            if (isCrashTransition && newlyRecorded.isEmpty()) {
-                val alreadyPending = bannerCrash != null &&
-                    pendingCrashFromBanner != null &&
-                    abs(pendingCrashFromBanner!! - bannerCrash) < 0.009 &&
-                    (nowMs - lastBannerCrashRecordedAtMs) < 15_000L
-
-                if (bannerCrash != null && !alreadyPending && !isDuplicateRecord(bannerCrash, nowMs) &&
-                    (previousPhase != GamePhase.CRASHED || pendingCrashFromBanner == null)
-                ) {
-                    pendingCrashFromBanner = bannerCrash
-                    lastBannerCrashRecordedAtMs = nowMs
-                    newlyRecorded += bannerCrash
-                    lastRecordedCrash = bannerCrash
-                    lastRecordedAtMs = nowMs
-                    monitoredCrashCount++
-                    latestCrashMultiplier = bannerCrash
-                    status = CrashMonitorStatus.TRACKING_LIVE
-                    summary = "Recorded current crash ${formatMult(bannerCrash)}x"
-                }
-            } else if (map.phase == GamePhase.IN_FLIGHT) {
-                // New round started flying -> clear any prior round banner marker
+            if (map.phase == GamePhase.IN_FLIGHT) {
+                // New round started flying -> clear any prior round banner marker and mark intervening flight
                 pendingCrashFromBanner = null
+                pendingBannerAwaitingRibbon = false
+                sawFlightSinceLastRecordedCrash = true
+            } else {
+                val isCrashTransition = map.phase == GamePhase.CRASHED ||
+                    (previousPhase == GamePhase.IN_FLIGHT && map.phase == GamePhase.BETTING_OPEN)
+
+                if (isCrashTransition && newlyRecorded.isEmpty()) {
+                    val alreadyPending = bannerCrash != null &&
+                        pendingCrashFromBanner != null &&
+                        abs(pendingCrashFromBanner!! - bannerCrash) < 0.009 &&
+                        (nowMs - lastBannerCrashRecordedAtMs) < 15_000L
+
+                    if (bannerCrash != null && !alreadyPending && !isDuplicateRecord(bannerCrash, nowMs) &&
+                        (previousPhase != GamePhase.CRASHED || pendingCrashFromBanner == null)
+                    ) {
+                        pendingCrashFromBanner = bannerCrash
+                        pendingBannerAwaitingRibbon = true
+                        lastBannerCrashRecordedAtMs = nowMs
+                        newlyRecorded += bannerCrash
+                        lastRecordedCrash = bannerCrash
+                        lastRecordedAtMs = nowMs
+                        sawFlightSinceLastRecordedCrash = false
+                        monitoredCrashCount++
+                        latestCrashMultiplier = bannerCrash
+                        status = CrashMonitorStatus.TRACKING_LIVE
+                        summary = "Recorded current crash ${formatMult(bannerCrash)}x"
+                    }
+                }
             }
         }
 
