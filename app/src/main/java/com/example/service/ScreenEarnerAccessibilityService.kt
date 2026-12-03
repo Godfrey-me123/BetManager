@@ -104,15 +104,44 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val db = BetManagerDatabase.getInstance(applicationContext)
         repository = BetManagerRepository(applicationContext, db.betManagerDao())
         engine = getOrCreateEngine(repository)
+        engine.attachExitAlarmContext(applicationContext)
 
         val platform = AndroidAccessibilityPlatform(
             service = this,
             onPassThroughRequested = { passThrough ->
-                overlayManager?.setPassThrough(passThrough)
+                val betActive = ::engine.isInitialized && engine.isBetActionActive()
+                val cashActive = ::engine.isInitialized && engine.isCashOutActionActive()
+                overlayManager?.setPassThrough(
+                    isPassThrough = passThrough,
+                    betHandDim = passThrough && (betActive || !cashActive),
+                    cashOutHandDim = passThrough && cashActive
+                )
             }
         )
         driver = AutoTouchDriver(platform)
-        scheduler = ScanScheduler(platform)
+        val ocrReader = com.example.service.ocr.OcrFallbackReader(
+            service = this,
+            excludedRegionsProvider = { overlayManager?.excludedBounds().orEmpty() }
+        )
+        val ocrEnricher = com.example.service.ocr.OcrMapEnricher()
+        scheduler = ScanScheduler(
+            platform,
+            ocrEnricher = { map ->
+                if (ocrReader.isSupported &&
+                    !AccessibilityController.isIgnoredSystemPackage(map.packageName, packageName) &&
+                    ocrReader.needsOcr(map)
+                ) {
+                    val frame = ocrReader.capture()
+                    try {
+                        ocrEnricher.enrich(map, frame)
+                    } finally {
+                        frame?.onDispose?.invoke()
+                    }
+                } else {
+                    map
+                }
+            }
+        )
         val alertManager = PatternAlertManager(applicationContext, repository)
         val strategyNotifManager = StrategyNotificationManager(applicationContext, repository)
         engine.attachPatternAlertManager(alertManager)
@@ -229,6 +258,18 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     repository.saveNotificationSettings(s.copy(vibrationEnabled = next))
                 }
             },
+            onToggleGameExitAlarm = {
+                val next = !repository.isGameExitAlarmEnabled()
+                repository.setGameExitAlarmEnabled(next)
+                engine.notifyGameExitAlarmToggled(next)
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@ScreenEarnerAccessibilityService,
+                        if (next) "Game Exit Alarm ON" else "Game Exit Alarm OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
             onToggleContinuousRecovery = {
                 serviceScope.launch {
                     val c = repository.getConfig()
@@ -241,6 +282,20 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             if (next) "Continuous Recovery (Pink/10x) ON" else "Continuous Recovery (Pink/10x) OFF",
                             Toast.LENGTH_SHORT
                         ).show()
+                    }
+                }
+            },
+            onCashOutHandTapped = {
+                engine.triggerManualHandCashOut { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onCashOutHandDraggedTo = { handBounds ->
+                engine.onCashOutHandDraggedAndDropped(handBounds) { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -257,14 +312,27 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             ) { ui, config, last, profit, keepAwake ->
                 OverlayCoreData(ui, config, last, profit, keepAwake)
             }
-            val prefsFlow = combine(
-                repository.customStrategiesFlow,
+            val alertPrefsFlow = combine(
                 repository.alarmHighSignalFlow,
                 repository.preSignalNotificationFlow,
                 repository.alertSoundFlow,
-                repository.alertVibrationFlow
-            ) { customStrategies, highAlarm, preSig, sound, vibrate ->
-                OverlayPrefsData(customStrategies, highAlarm, preSig, sound, vibrate)
+                repository.alertVibrationFlow,
+                repository.gameExitAlarmFlow
+            ) { highAlarm, preSig, sound, vibrate, exitAlarm ->
+                AlertOverlayToggles(highAlarm, preSig, sound, vibrate, exitAlarm)
+            }
+            val prefsFlow = combine(
+                repository.customStrategiesFlow,
+                alertPrefsFlow
+            ) { customStrategies, alerts ->
+                OverlayPrefsData(
+                    customStrategies = customStrategies,
+                    alarmHighSignalEnabled = alerts.alarmHighSignalEnabled,
+                    preSignalEnabled = alerts.preSignalEnabled,
+                    alertSoundEnabled = alerts.alertSoundEnabled,
+                    alertVibrationEnabled = alerts.alertVibrationEnabled,
+                    gameExitAlarmEnabled = alerts.gameExitAlarmEnabled
+                )
             }
 
             combine(coreFlow, prefsFlow) { core, prefs -> core to prefs }
@@ -307,7 +375,13 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             alertVibrationEnabled = p.alertVibrationEnabled,
                             continuousRecoveryPinkAbove10x = d.config.continuousRecoveryPinkAbove10x,
                             isContinuousRecoveryActive = ui.isContinuousRecoveryActive,
-                            continuousRecoveryStrategyName = ui.continuousRecoveryStrategyName
+                            continuousRecoveryStrategyName = ui.continuousRecoveryStrategyName,
+                            cashOutHandState = ui.cashOutHandState,
+                            cashOutTargetDetected = ui.cashOutTargetDetected,
+                            cashOutTargetSummary = ui.cashOutTargetSummary,
+                            timedAutoCashOutEnabled = ui.timedAutoCashOutEnabled,
+                            timedAutoCashOutSeconds = ui.timedAutoCashOutSeconds,
+                            gameExitAlarmEnabled = p.gameExitAlarmEnabled
                         )
                     )
                     if (!exited && (ui.recoveryState.isInRecoveryFlow || ui.recoveryStatusMessage == "Game recovered")) {
@@ -335,12 +409,21 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val keepScreenAwake: Boolean
     )
 
+    private class AlertOverlayToggles(
+        val alarmHighSignalEnabled: Boolean,
+        val preSignalEnabled: Boolean,
+        val alertSoundEnabled: Boolean,
+        val alertVibrationEnabled: Boolean,
+        val gameExitAlarmEnabled: Boolean
+    )
+
     private class OverlayPrefsData(
         val customStrategies: List<com.example.data.model.CustomPatternStrategy>,
         val alarmHighSignalEnabled: Boolean,
         val preSignalEnabled: Boolean,
         val alertSoundEnabled: Boolean,
-        val alertVibrationEnabled: Boolean
+        val alertVibrationEnabled: Boolean,
+        val gameExitAlarmEnabled: Boolean
     )
 
     /** Overlay stake -/+ : only while stopped. Step scales with the base stake. */
@@ -369,11 +452,14 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         if (!isWindowStateChanged && !isWindowContentChanged) return
 
         val targetBounds = if (::engine.isInitialized) engine.activeTargetBounds() else null
+        val cashOutBounds = if (::engine.isInitialized) engine.activeCashOutScanBounds() else null
+        val recovering = ::engine.isInitialized && engine.hasActiveRecoveryFlow()
 
         if (isWindowStateChanged) {
             serviceScope.launch {
                 val imeVisible = AndroidAccessibilityPlatform(this@ScreenEarnerAccessibilityService).hasImeWindow()
-                val allowSamePkg = ::engine.isInitialized && (
+                val betPending = ::engine.isInitialized && engine.isBetActionActive()
+                val allowSamePkg = ::engine.isInitialized && !betPending && (
                     engine.state.value.isRunning ||
                         engine.hasActiveRecoveryFlow()
                     )
@@ -382,7 +468,9 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     isWindowStateChanged = true,
                     isImeVisible = imeVisible,
                     preferredBetPanelBounds = targetBounds,
-                    allowSamePackageWindowTransition = allowSamePkg
+                    allowSamePackageWindowTransition = allowSamePkg,
+                    preferredCashOutPanelBounds = cashOutBounds,
+                    minSamePackageIntervalMs = if (recovering) 100L else 250L
                 )
                 if (scan != null) {
                     engine.handleScreenEvent(scan)
@@ -392,11 +480,16 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         }
 
         // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running, recovering, or clearing a bet lock
+        val betPending = ::engine.isInitialized && engine.isBetActionActive()
+        if (betPending) {
+            trailingContentScanJob?.cancel()
+            return
+        }
         val shouldScanContent = ::engine.isInitialized && (
             engine.state.value.isRunning ||
                 engine.state.value.handAutoBetEnabled ||
                 engine.hasActiveBetLock() ||
-                engine.hasActiveRecoveryFlow()
+                recovering
             )
         if (!shouldScanContent) return
 
@@ -404,19 +497,23 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             val scan = scheduler.onContentChangedThrottled(
                 packageName = pkg,
                 preferredBetPanelBounds = targetBounds,
-                minIntervalMs = 350L
+                minIntervalMs = if (recovering) 180L else 350L,
+                preferredCashOutPanelBounds = cashOutBounds
             )
             if (scan != null) {
                 trailingContentScanJob?.cancel()
                 engine.handleScreenEvent(scan)
             } else if (trailingContentScanJob?.isActive != true) {
                 trailingContentScanJob = serviceScope.launch {
-                    delay(240L)
+                    delay(if (recovering) 140L else 240L)
+                    val stillRecovering = ::engine.isInitialized && engine.hasActiveRecoveryFlow()
                     val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
+                    val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
                     val followUp = scheduler.onContentChangedThrottled(
                         packageName = pkg,
                         preferredBetPanelBounds = trailingTarget,
-                        minIntervalMs = 220L
+                        minIntervalMs = if (stillRecovering) 120L else 220L,
+                        preferredCashOutPanelBounds = trailingCashOut
                     )
                     if (followUp != null) {
                         engine.handleScreenEvent(followUp)

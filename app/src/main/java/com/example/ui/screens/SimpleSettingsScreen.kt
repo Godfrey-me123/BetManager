@@ -63,6 +63,7 @@ fun SimpleSettingsScreen(
     preSignalNotificationEnabled: Boolean = true,
     alertSoundEnabled: Boolean = true,
     alertVibrationEnabled: Boolean = true,
+    gameExitAlarmEnabled: Boolean = true,
     onBaseStakeChange: (Double) -> Unit = {},
     onAfterLossModeChange: (AfterLossMode) -> Unit = {},
     onAddAmountChange: (Double) -> Unit = {},
@@ -81,6 +82,7 @@ fun SimpleSettingsScreen(
     onTogglePreSignalNotification: (Boolean) -> Unit = {},
     onToggleAlertSound: (Boolean) -> Unit = {},
     onToggleAlertVibration: (Boolean) -> Unit = {},
+    onToggleGameExitAlarm: (Boolean) -> Unit = {},
     onToggleContinuousRecovery: (Boolean) -> Unit = {},
     onToggleTimedAutoCashOut: (Boolean) -> Unit = {},
     onTimedAutoCashOutSecondsChange: (Double) -> Unit = {},
@@ -370,13 +372,13 @@ fun SimpleSettingsScreen(
                                 .padding(end = 12.dp)
                         ) {
                             Text(
-                                text = "Timed Auto Cashout (BET Hand)",
+                                text = "Timed Auto Cashout (CASHOUT Hand)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
                                 text = if (selectedTimedAutoCashOut) {
-                                    "ON: BET hand requests Cash Out after ${formatTimedSecondsInput(parsedTimedSeconds?.takeIf { isTimedSecondsValid } ?: config.timedAutoCashOutSeconds)}s of confirmed upward flight"
+                                    "ON: CASHOUT hand requests Cash Out after ${formatTimedSecondsInput(parsedTimedSeconds?.takeIf { isTimedSecondsValid } ?: config.timedAutoCashOutSeconds)}s of confirmed upward flight"
                                 } else {
                                     "OFF: Separate from multiplier Auto Cash Out; existing BET & game Auto Cash Out rules apply"
                                 },
@@ -399,12 +401,12 @@ fun SimpleSettingsScreen(
                         onValueChange = { raw ->
                             timedCashOutSecondsText = raw
                         },
-                        label = { Text("Timed Auto Cashout delay (seconds)") },
+                        label = { Text("Cashout Time (seconds)") },
                         isError = !isTimedSecondsValid,
                         supportingText = {
                             Text(
                                 if (isTimedSecondsValid) {
-                                    "Default: 6s. Measured after multiplier confirms upward movement (0.5s - 300s)."
+                                    "Default: 6s. CASHOUT hand waits this many seconds after active flight and moving multiplier confirm (0.5s - 300s)."
                                 } else {
                                     "Enter a positive number between 0.5 and 300 seconds."
                                 }
@@ -625,6 +627,38 @@ fun SimpleSettingsScreen(
                             checked = alertVibrationEnabled,
                             onCheckedChange = onToggleAlertVibration,
                             modifier = Modifier.testTag("alert_vibration_toggle")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Game Exit Warning Alarm",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (gameExitAlarmEnabled) {
+                                    "ON: Rings on accidental game exit even when other notifications or alarms are OFF"
+                                } else {
+                                    "OFF: Silent during automatic game session recovery"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (gameExitAlarmEnabled) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = gameExitAlarmEnabled,
+                            onCheckedChange = onToggleGameExitAlarm,
+                            modifier = Modifier.testTag("game_exit_alarm_toggle")
                         )
                     }
                     if (isAlarmActive) {

@@ -32,7 +32,9 @@ class ScanScheduler(
     private val platform: DriverPlatform,
     private val scanDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val heartbeatIntervalMs: Long = 5000L,
-    private val timeProvider: () -> Long = { System.currentTimeMillis() }
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    /** Optional OCR fallback: may only ADD missing evidence to the map. Null = behaviour unchanged. */
+    private val ocrEnricher: (suspend (ScreenMap) -> ScreenMap)? = null
 ) {
     private var heartbeatJob: Job? = null
     private var lastObservedPackage: String = ""
@@ -49,16 +51,23 @@ class ScanScheduler(
         scope: CoroutineScope,
         intervalMs: Long = heartbeatIntervalMs,
         preferredBetPanelBoundsProvider: (() -> RectBounds?)? = null,
+        preferredCashOutPanelBoundsProvider: (() -> RectBounds?)? = null,
+        activeRecoveryProvider: (() -> Boolean)? = null,
+        recoveryIntervalMs: Long = 750L,
         onHeartbeatScan: suspend (ScreenMap) -> Unit
     ) {
         stopHeartbeat()
         val effectiveInterval = intervalMs.coerceAtLeast(1500L)
+        val fastRecoveryInterval = recoveryIntervalMs.coerceAtLeast(300L)
         heartbeatJob = scope.launch {
             while (isActive) {
-                delay(effectiveInterval)
+                val recovering = activeRecoveryProvider?.invoke() == true
+                val waitMs = if (recovering) minOf(effectiveInterval, fastRecoveryInterval) else effectiveInterval
+                delay(waitMs)
                 val map = runScan(
                     reason = ScanReason.HEARTBEAT_S4,
-                    preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke()
+                    preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke(),
+                    preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke()
                 )
                 onHeartbeatScan(map)
             }
@@ -72,12 +81,30 @@ class ScanScheduler(
 
     suspend fun runScan(
         reason: ScanReason,
-        preferredBetPanelBounds: RectBounds? = null
+        preferredBetPanelBounds: RectBounds? = null,
+        preferredCashOutPanelBounds: RectBounds? = null,
+        skipOcr: Boolean = false
     ): ScreenMap = withContext(scanDispatcher) {
-        val map = if (preferredBetPanelBounds != null) {
-            platform.scanScreenWithPanel(preferredBetPanelBounds)
+        val a11yMap = when {
+            preferredCashOutPanelBounds != null -> platform.scanScreenWithPanels(
+                preferredBetPanelBounds = preferredBetPanelBounds,
+                preferredCashOutPanelBounds = preferredCashOutPanelBounds
+            )
+            preferredBetPanelBounds != null -> platform.scanScreenWithPanel(preferredBetPanelBounds)
+            else -> platform.scanScreen()
+        }
+        val map = if (skipOcr) {
+            a11yMap
         } else {
-            platform.scanScreen()
+            ocrEnricher?.let { enrich ->
+                try {
+                    enrich(a11yMap)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    a11yMap // OCR is a best-effort supplement; never break the accessibility scan
+                }
+            } ?: a11yMap
         }
         lastScreenMap = map
         lastObservedPackage = map.packageName
@@ -99,7 +126,9 @@ class ScanScheduler(
         isWindowStateChanged: Boolean,
         isImeVisible: Boolean,
         preferredBetPanelBounds: RectBounds? = null,
-        allowSamePackageWindowTransition: Boolean = false
+        allowSamePackageWindowTransition: Boolean = false,
+        preferredCashOutPanelBounds: RectBounds? = null,
+        minSamePackageIntervalMs: Long = 250L
     ): ScreenMap? {
         if (AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
             return null
@@ -109,10 +138,10 @@ class ScanScheduler(
         val keyboardClosed = lastImeState && !isImeVisible
         val samePackageWindowShift = allowSamePackageWindowTransition &&
             !packageName.isNullOrBlank() &&
-            (timeProvider() - lastScanAtMs) >= 250L
+            (timeProvider() - lastScanAtMs) >= minSamePackageIntervalMs.coerceAtLeast(50L)
 
         return if (isWindowStateChanged && (packageChanged || keyboardClosed || samePackageWindowShift)) {
-            runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds)
+            runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds, preferredCashOutPanelBounds)
         } else {
             // Section 3: Ignore content-changed events and avoid continuous scanning.
             null
@@ -126,7 +155,8 @@ class ScanScheduler(
     suspend fun onContentChangedThrottled(
         packageName: String?,
         preferredBetPanelBounds: RectBounds? = null,
-        minIntervalMs: Long = 900L
+        minIntervalMs: Long = 900L,
+        preferredCashOutPanelBounds: RectBounds? = null
     ): ScreenMap? {
         if (AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
             return null
@@ -136,7 +166,7 @@ class ScanScheduler(
             return null
         }
         lastContentDispatchAtMs = now
-        return runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds)
+        return runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds, preferredCashOutPanelBounds)
     }
 
     suspend fun onOrientationChanged(): ScreenMap =

@@ -1130,4 +1130,66 @@ class GameSessionRecoveryTest {
             db.close()
         }
     }
+
+    // ------------------------------------------------------------------
+    // Test 10 — Fast recovery: lobby card beats soft loading & single URL-fail fallback
+    // ------------------------------------------------------------------
+    @Test
+    fun `test 10 fast recovery classifies lobby with soft loading as GAME_LOBBY and falls back immediately after single URL failure`() = runTest {
+        val lobbyNodes = listOf(
+            ScannedNode("url", UiTarget("url", RectBounds(0, 0, 1080, 120), text = "https://www.betpawa.co.tz/casino", viewId = "url_bar")),
+            ScannedNode("spinner", UiTarget("spinner", RectBounds(400, 140, 680, 200), text = "Loading...", isVisible = true)),
+            ScannedNode("tile_aviator", UiTarget("tile_aviator", RectBounds(60, 320, 420, 520), text = "Aviator", isClickable = true, isVisible = true))
+        )
+        val scannedLobby = AccessibilityController.scanNodes("com.android.chrome", lobbyNodes, nowMs = 1000L)
+        assertEquals(PlatformScreenType.GAME_LOBBY, scannedLobby.platformScreenType)
+        assertFalse(scannedLobby.gameWindowFound)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        try {
+            app.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            repo.ensureInitialized()
+            repo.saveConfig(StrategyConfig(baseStake = 10.0, scanHeartbeatMs = 60_000L).normalized())
+
+            val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime })
+            platform.currentScreen = gameSnapshot(testScheduler.currentTime)
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher))
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+            engine.start()
+            runCurrent()
+            waitUntilEngineStarted(engine, scheduler, 10.0) { runCurrent() }
+
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
+            runCurrent()
+
+            // First off-game lobby scan
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
+            runCurrent()
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+
+            // Past fast CONFIRM_MISSING_MS (650ms) -> Priority 1 opens saved URL once
+            testScheduler.advanceTimeBy(700L)
+            emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
+            runCurrent()
+            assertEquals(1, platform.openedUrls.size)
+
+            // Saved URL stays on lobby after 1.0s cooldown -> immediately falls back to clicking tile_aviator (never wastes 2nd URL attempt)
+            testScheduler.advanceTimeBy(1100L)
+            emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
+            runCurrent()
+            assertEquals(1, platform.openedUrls.size)
+            assertEquals(listOf("tile_aviator"), platform.clickedNodes)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
 }

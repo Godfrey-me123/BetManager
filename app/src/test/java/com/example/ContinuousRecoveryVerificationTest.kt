@@ -40,6 +40,7 @@ import com.example.service.GamePhase
 import com.example.service.RectBounds
 import com.example.service.ScanScheduler
 import com.example.service.ScreenMap
+import com.example.service.SwitchState
 import com.example.service.UiTarget
 import com.example.ui.BetManagerViewModel
 import com.example.ui.screens.SimpleSettingsScreen
@@ -211,7 +212,9 @@ class ContinuousRecoveryVerificationTest {
         phase: GamePhase = GamePhase.BETTING_OPEN,
         stakeTarget: UiTarget,
         betTarget: UiTarget,
-        hasCancel: Boolean = false
+        hasCancel: Boolean = false,
+        autoCashOutState: SwitchState = SwitchState.ON,
+        autoCashOutTarget: Double = 2.0
     ): ScreenMap = ScreenMap(
         timestampMs = timeMs,
         packageName = "com.android.chrome",
@@ -219,7 +222,9 @@ class ContinuousRecoveryVerificationTest {
         ribbonMultipliers = ribbon,
         stakeField = stakeTarget,
         betButton = if (hasCancel || phase != GamePhase.BETTING_OPEN) null else betTarget,
-        cancelButton = if (hasCancel) UiTarget("cancel", RectBounds(520, 1100, 980, 1240), text = "Cancel", isClickable = true) else null
+        cancelButton = if (hasCancel) UiTarget("cancel", RectBounds(520, 1100, 980, 1240), text = "Cancel", isClickable = true) else null,
+        autoCashOutState = autoCashOutState,
+        autoCashOutTarget = autoCashOutTarget
     )
 
     @Test
@@ -409,7 +414,12 @@ class ContinuousRecoveryVerificationTest {
         }
 
         val migratedDb = Room.databaseBuilder(context, BetManagerDatabase::class.java, dbName)
-            .addMigrations(BetManagerDatabase.MIGRATION_2_3, BetManagerDatabase.MIGRATION_3_4, BetManagerDatabase.MIGRATION_5_6)
+            .addMigrations(
+                BetManagerDatabase.MIGRATION_2_3,
+                BetManagerDatabase.MIGRATION_3_4,
+                BetManagerDatabase.MIGRATION_5_6,
+                BetManagerDatabase.MIGRATION_6_7
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -587,7 +597,7 @@ class ContinuousRecoveryVerificationTest {
             // 3. Confirmed LOSS at 1.20x (Blue) -> activates Pink continuous recovery & IMMEDIATELY bets 2000 on this open round!
             pushRibbon(listOf(1.20, 12.50, 1.70))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
-            assertEquals(ContinuousRecoveryTargets.ID_PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
+            assertEquals(ContinuousRecoveryStrategyId.PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
             assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
@@ -669,7 +679,7 @@ class ContinuousRecoveryVerificationTest {
             // Loss at 1.15x -> ADD progression -> 1500 under bet_after_above_10x continuous recovery
             pushRibbon(listOf(1.15, 11.20, 1.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
-            assertEquals(ContinuousRecoveryTargets.ID_BET_AFTER_ABOVE_10X, engine.state.value.continuousRecoveryStrategyId)
+            assertEquals(ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1500.0, engine.state.value.currentStake, 0.01)
             assertEquals(listOf("1000.00", "1500.00"), platform.setTextHistory)
 
@@ -715,9 +725,10 @@ class ContinuousRecoveryVerificationTest {
             val stakeTarget = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "20.00", isEditable = true, isClickable = true)
             val betTarget = UiTarget("bet_btn", RectBounds(520, 1100, 980, 1240), text = "Bet", isClickable = true)
             var currentRibbon = listOf(4.10, 5.20)
+            var currentAutoTarget = 3.0
             val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime }).apply {
                 focusedTarget = stakeTarget
-                screenMapProvider = { snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget) }
+                screenMapProvider = { snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget, autoCashOutTarget = currentAutoTarget) }
             }
 
             // Use cashOutTarget=3.0 so 2.20x (Purple) is a LOSS on non-target Blue strategy
@@ -726,7 +737,7 @@ class ContinuousRecoveryVerificationTest {
             suspend fun pushRibbon(ribbon: List<Double>) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget, autoCashOutTarget = currentAutoTarget))
                 testScheduler.advanceUntilIdle()
             }
             engine.start()
@@ -747,6 +758,7 @@ class ContinuousRecoveryVerificationTest {
             engine.resetForNewSession()
             runCurrent()
             repo.saveConfig(repo.getConfig().copy(cashOutTarget = 2.0).normalized())
+            currentAutoTarget = 2.0
             repo.saveCustomStrategy(buildPinkStrategy())
             engine.syncStakeWithConfig(resetProgression = true)
             runCurrent()
@@ -764,7 +776,7 @@ class ContinuousRecoveryVerificationTest {
             // Loss at 1.30x (which ALSO matches Blue strategy!) -> Pink MUST retain ownership and double to 2000
             pushRibbon(listOf(1.30, 12.00, 4.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
-            assertEquals(ContinuousRecoveryTargets.ID_PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
+            assertEquals(ContinuousRecoveryStrategyId.PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
 
             engine.stopForExit()
@@ -818,9 +830,10 @@ class ContinuousRecoveryVerificationTest {
             runCurrent()
             awaitEngineReady(engine, 1000.0, testScheduler)
 
-            // Pink signal 12.00x with confirmOnPoll=false -> NOT confirmed
+            // Pink signal 12.00x with confirmOnPoll=false -> TAP_UNCERTAIN holds same-round lock without confirming bet
             pushRibbon(listOf(12.00, 1.50, 2.50))
-            assertFalse(engine.hasActiveBetLock())
+            assertTrue(engine.hasActiveBetLock())
+            assertFalse(engine.state.value.isContinuousRecoveryActive)
 
             // Crash 1.20x after unconfirmed bet -> MUST NOT activate continuous recovery or double!
             pushRibbon(listOf(1.20, 12.00, 1.50))

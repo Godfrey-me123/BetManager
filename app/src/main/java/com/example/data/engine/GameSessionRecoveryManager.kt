@@ -33,10 +33,10 @@ data class RecoveryEvaluation(
 class GameSessionRecoveryManager {
 
     companion object {
-        const val CONFIRM_MISSING_MS = 1_200L
-        const val MAX_CONFIRM_MISSING_MS = 2_500L
-        const val LOADING_GRACE_MS = 5_000L
-        const val RETRY_COOLDOWN_MS = 2_500L
+        const val CONFIRM_MISSING_MS = 650L
+        const val MAX_CONFIRM_MISSING_MS = 1_200L
+        const val LOADING_GRACE_MS = 2_000L
+        const val RETRY_COOLDOWN_MS = 1_000L
         const val MAX_RECOVERY_ATTEMPTS = 4
 
         private val KNOWN_BRANDS = listOf(
@@ -278,8 +278,12 @@ class GameSessionRecoveryManager {
                 missingScanCount = scans,
                 updatedAtMs = eventTimeMs
             )
-            // Fall through into recovery execution unless login/loading requires waiting
-            if (screenType == PlatformScreenType.LOGIN_SCREEN || isLoadingOnly) {
+            val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
+            val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
+                findMatchingGameTarget(saved, map.clickableTargets) != null
+
+            // Fall through into recovery execution unless login or early loading without reopen path requires waiting
+            if (screenType == PlatformScreenType.LOGIN_SCREEN || (isLoadingOnly && !hasDirectReopenPath)) {
                 return RecoveryEvaluation(
                     updatedSnapshot = confirmedMissing,
                     recoveryState = GameRecoveryState.RECOVERY_PENDING,
@@ -299,10 +303,13 @@ class GameSessionRecoveryManager {
 
         // 2) Already in RECOVERY_PENDING / REOPENING_GAME / VERIFYING_GAME / RECOVERY_FAILED
         if (screenType == PlatformScreenType.LOGIN_SCREEN) {
-            // Never bypass authentication or press login controls automatically
+            // Never bypass authentication or press login controls automatically; reset attempt counters so post-login resumes immediately
             val waitingLogin = saved.copy(
                 recoveryState = GameRecoveryState.RECOVERY_PENDING,
                 recoveryStatusMessage = "Waiting for login",
+                recoveryAttemptCount = 0,
+                urlFailureCount = 0,
+                lastRecoveryAttemptMs = 0L,
                 updatedAtMs = eventTimeMs
             )
             return RecoveryEvaluation(
@@ -317,6 +324,16 @@ class GameSessionRecoveryManager {
         }
 
         if (isLoadingOnly) {
+            val missingElapsed = if (saved.gameMissingSinceMs > 0L) (eventTimeMs - saved.gameMissingSinceMs).coerceAtLeast(0L) else 0L
+            val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
+            val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
+                findMatchingGameTarget(saved, map.clickableTargets) != null
+            if (saved.recoveryState != GameRecoveryState.RECOVERY_FAILED &&
+                hasDirectReopenPath &&
+                missingElapsed >= LOADING_GRACE_MS
+            ) {
+                return attemptReopenStep(saved, map, screenType, wrongGameActive, driver, eventTimeMs)
+            }
             val waitingLoad = saved.copy(
                 recoveryState = if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
                     GameRecoveryState.RECOVERY_FAILED
@@ -420,7 +437,7 @@ class GameSessionRecoveryManager {
 
         // Priority 1: Saved full game URL inside browser platform (never invent URLs)
         val savedUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
-        if (driver != null && saved.isBrowserPlatform && savedUrl != null && urlFailures < 2 && !wrongGameActive) {
+        if (driver != null && saved.isBrowserPlatform && savedUrl != null && urlFailures < 1 && !wrongGameActive) {
             val launched = driver.openSavedGameUrl(savedUrl, saved.platformPackage)
             if (launched) {
                 val reopening = saved.copy(

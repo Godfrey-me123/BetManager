@@ -132,8 +132,10 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     val preSignalNotificationEnabled: StateFlow<Boolean> = repository.preSignalNotificationFlow
     val alertSoundEnabled: StateFlow<Boolean> = repository.alertSoundFlow
     val alertVibrationEnabled: StateFlow<Boolean> = repository.alertVibrationFlow
+    val gameExitAlarmEnabled: StateFlow<Boolean> = repository.gameExitAlarmFlow
 
     init {
+        engine.attachExitAlarmContext(application)
         engine.attachStrategyNotificationManager(notificationManager)
         viewModelScope.launch {
             repository.ensureInitialized()
@@ -282,7 +284,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             repository.log(
                 LogCategory.STRATEGY,
-                "Timed Auto Cashout (BET Hand) ${if (enabled) "enabled" else "disabled"}"
+                "Timed Auto Cashout (CASHOUT Hand) ${if (enabled) "enabled" else "disabled"}"
             )
         }
     }
@@ -361,6 +363,17 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val s = repository.getNotificationSettings()
             repository.saveNotificationSettings(s.copy(vibrationEnabled = enabled))
+        }
+    }
+
+    fun toggleGameExitAlarm(enabled: Boolean) {
+        repository.setGameExitAlarmEnabled(enabled)
+        engine.notifyGameExitAlarmToggled(enabled)
+        viewModelScope.launch {
+            repository.log(
+                LogCategory.STRATEGY,
+                "Game Exit Warning Alarm ${if (enabled) "enabled" else "disabled"}"
+            )
         }
     }
 

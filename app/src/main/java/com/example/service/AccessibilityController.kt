@@ -15,6 +15,12 @@ data class ScannedNode(
     val treeOrder: Int = 0
 )
 
+data class DetectedCashOutTarget(
+    val cashOutButton: UiTarget,
+    val panelIndex: Int = 1,
+    val matchReason: String = "Cash Out target detected"
+)
+
 /**
  * Scanning-only controller (Section 2.4, 2.5, 3, and Rule R2).
  * Never executes clicks, typing, or limit probing.
@@ -154,7 +160,8 @@ object AccessibilityController {
         nodes: List<ScannedNode>,
         hasImeWindow: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
-        preferredBetPanelBounds: RectBounds? = null
+        preferredBetPanelBounds: RectBounds? = null,
+        preferredCashOutPanelBounds: RectBounds? = null
     ): ScreenMap {
         val visibleNodes = nodes.filter { it.target.isVisible && !it.target.bounds.isEmpty }
         if (visibleNodes.isEmpty()) {
@@ -213,16 +220,26 @@ object AccessibilityController {
             it.target.bounds.top in panelMinY until panelMaxY
         }
 
-        val cancelButton = panelNodes.firstOrNull { isCancelButton(it.target) }?.target
+        val cancelButtons = findCancelActionButtons(panelNodes, visibleNodes)
+            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+        val cancelButton = if (preferredBetPanelBounds != null && cancelButtons.isNotEmpty()) {
+            (cancelButtons.firstOrNull {
+                it.target.bounds.containsPoint(preferredBetPanelBounds.centerX, preferredBetPanelBounds.centerY) ||
+                    it.target.bounds.overlaps(preferredBetPanelBounds)
+            } ?: cancelButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) })?.target
+        } else {
+            cancelButtons.firstOrNull()?.target
+        }
         val cashOutButtons = findCashOutActionButtons(visibleNodes)
             .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+        val cashOutFocusBounds = preferredCashOutPanelBounds
         val matchedCashOutButton = if (cashOutButtons.isNotEmpty()) {
             when {
-                preferredBetPanelBounds != null -> {
+                cashOutFocusBounds != null -> {
                     cashOutButtons.firstOrNull {
-                        it.target.bounds.containsPoint(preferredBetPanelBounds.centerX, preferredBetPanelBounds.centerY) ||
-                            it.target.bounds.overlaps(preferredBetPanelBounds)
-                    } ?: cashOutButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) }
+                        it.target.bounds.containsPoint(cashOutFocusBounds.centerX, cashOutFocusBounds.centerY) ||
+                            it.target.bounds.overlaps(cashOutFocusBounds)
+                    } ?: cashOutButtons.minByOrNull { it.target.bounds.distanceSqTo(cashOutFocusBounds) }
                 }
                 else -> {
                     val panelNodeIds = panelNodes.mapTo(HashSet()) { it.id }
@@ -274,7 +291,8 @@ object AccessibilityController {
             visibleNodes = visibleNodes,
             betButton = selectedBetButton?.target,
             cancelButton = cancelButton,
-            panelButtonsTopY = panelTopY
+            panelButtonsTopY = panelTopY,
+            cashOutButton = matchedCashOutButton ?: cashOutButtons.firstOrNull()?.target
         )
         val hasCrashGameEvidence = selectedBetButton != null ||
             cancelButton != null ||
@@ -446,6 +464,95 @@ object AccessibilityController {
         )
     }
 
+    /**
+     * Detects the live clickable game Cash Out button lying under or overlapping the user's dragged CASHOUT hand.
+     * Strictly rejects Bet buttons, Auto Cash Out switches/inputs, EditTexts, tabs, and confirmation banners.
+     */
+    fun detectCashOutTargetAtHand(
+        handBounds: RectBounds,
+        nodes: List<ScannedNode>
+    ): DetectedCashOutTarget? {
+        if (handBounds.isEmpty) return null
+        val visibleNodes = nodes.filter { it.target.isVisible && !it.target.bounds.isEmpty }
+        if (visibleNodes.isEmpty()) return null
+
+        val maxScreenWidth = visibleNodes.maxOfOrNull { it.target.bounds.right } ?: 1080
+        val maxScreenHeight = visibleNodes.maxOfOrNull { it.target.bounds.bottom } ?: 1920
+        val maxRootArea = maxScreenWidth.toLong() * maxScreenHeight.toLong()
+
+        val sortedCashOutButtons = findCashOutActionButtons(visibleNodes)
+            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+
+        val handCenterX = handBounds.centerX
+        val handCenterY = handBounds.centerY
+
+        val explicitHit = sortedCashOutButtons
+            .filter {
+                it.target.bounds.containsPoint(handCenterX, handCenterY) ||
+                    it.target.bounds.overlaps(handBounds)
+            }
+            .maxWithOrNull(
+                compareBy<ScannedNode>(
+                    { if (it.target.bounds.containsPoint(handCenterX, handCenterY)) 1 else 0 },
+                    { it.target.bounds.overlapArea(handBounds) },
+                    { -it.target.bounds.area }
+                )
+            )
+
+        if (explicitHit != null) {
+            val idx = (sortedCashOutButtons.indexOfFirst { it.id == explicitHit.id }.takeIf { it >= 0 } ?: 0) + 1
+            return DetectedCashOutTarget(
+                cashOutButton = explicitHit.target,
+                panelIndex = idx,
+                matchReason = "Cash Out button detected (${explicitHit.target.primaryText().replace('\n', ' ')})"
+            )
+        }
+
+        val candidatesUnderHand = visibleNodes.filter { node ->
+            val t = node.target
+            val lower = t.primaryText().trim().lowercase()
+            val idLower = t.viewId.lowercase()
+            val oversized = t.bounds.width > (maxScreenWidth * 0.85f) ||
+                (maxRootArea > 0 && t.bounds.area > (maxRootArea * 0.35f))
+            val excludedText = lower == "bet" || lower.startsWith("bet ") || lower.startsWith("bet\n") ||
+                lower == "2x" || lower == "x2" || lower == "×2" ||
+                lower.contains("auto") || lower.contains("cashed") || lower.contains("you won") ||
+                lower.contains("cancel") || lower.contains("history") ||
+                lower == "-" || lower == "+" || lower == "−"
+            val isUrl = idLower.contains("url_bar") || idLower.contains("omnibox")
+            val isButtonLike = t.isClickable ||
+                t.className.contains("Button", ignoreCase = true) ||
+                idLower.contains("cash") ||
+                lower.contains("cash")
+
+            !oversized &&
+                !t.isEditable &&
+                !t.isCheckable &&
+                !t.className.contains("EditText", ignoreCase = true) &&
+                !isTabButton(t, "bet", visibleNodes) &&
+                !isTabButton(t, "auto", visibleNodes) &&
+                !excludedText &&
+                !isUrl &&
+                isButtonLike &&
+                t.bounds.height >= 32 &&
+                t.bounds.width >= 48 &&
+                (t.bounds.containsPoint(handCenterX, handCenterY) || t.bounds.overlapArea(handBounds) > (handBounds.area / 5))
+        }
+
+        val fallbackHit = candidatesUnderHand.minWithOrNull(
+            compareBy<ScannedNode>(
+                { if (it.target.bounds.containsPoint(handCenterX, handCenterY)) 0 else 1 },
+                { it.target.bounds.area }
+            )
+        ) ?: return null
+
+        return DetectedCashOutTarget(
+            cashOutButton = fallbackHit.target,
+            panelIndex = 1,
+            matchReason = "Cash Out control detected under hand"
+        )
+    }
+
     private fun resolveStakeFieldForBetButton(
         betButton: UiTarget,
         visibleNodes: List<ScannedNode>,
@@ -526,7 +633,8 @@ object AccessibilityController {
                 ((lower.startsWith("bet\n") || lower.startsWith("bet ")) &&
                     (lower.contains("tzs") || lower.contains("usd") || lower.contains("kes") ||
                         lower.contains("ugx") || lower.contains("ngn") || lower.contains("ghs") ||
-                        lower.contains("zmw") || Regex("\\d").containsMatchIn(lower)))
+                        lower.contains("zmw") || lower.contains("zar") || lower.contains("bwp") ||
+                        Regex("\\d").containsMatchIn(lower)))
         }
 
         fun collectDescendantTexts(rootId: String): List<String> {
@@ -565,7 +673,21 @@ object AccessibilityController {
                 )) || isActionBetText(lower)
 
             val looksLikeBetId = viewLower.contains("bet_button") || viewLower == "btn_bet"
-            if ((looksLikeBetText || looksLikeBetId) && !lower.contains("auto bet")) {
+            val descLowerForId = if (looksLikeBetId && lower.isBlank()) {
+                collectDescendantTexts(node.id).joinToString(" ").trim().lowercase()
+            } else {
+                ""
+            }
+            val effectiveLower = if (lower.isNotBlank()) lower else descLowerForId
+            val excludedBetCandidate = effectiveLower.contains("auto bet") ||
+                effectiveLower.contains("auto_bet") ||
+                effectiveLower.contains("auto cash") ||
+                effectiveLower.contains("autocash") ||
+                effectiveLower.contains("cancel") ||
+                effectiveLower.contains("cash") ||
+                viewLower.contains("cancel") ||
+                viewLower.contains("cash")
+            if ((looksLikeBetText || looksLikeBetId) && !excludedBetCandidate) {
                 val parent = node.parentId?.let { nodeById[it] }
                 val parentLower = parent?.target?.primaryText()?.trim()?.lowercase().orEmpty()
                 val promoteParent = !target.isClickable &&
@@ -758,10 +880,96 @@ object AccessibilityController {
         }
     }
 
+    private fun findCancelActionButtons(
+        panelNodes: List<ScannedNode>,
+        allNodes: List<ScannedNode>
+    ): List<ScannedNode> {
+        val nodeById = allNodes.associateBy { it.id }
+        val childrenByParent = allNodes.filter { it.parentId != null }.groupBy { it.parentId!! }
+        val maxScreenWidth = allNodes.maxOfOrNull { it.target.bounds.right } ?: 1080
+        val matchedIds = linkedSetOf<String>()
+        val results = mutableListOf<ScannedNode>()
+
+        fun collectDescendantTexts(rootId: String): List<String> {
+            val texts = mutableListOf<String>()
+            val queue = ArrayDeque<String>()
+            childrenByParent[rootId].orEmpty().forEach { queue.add(it.id) }
+            var steps = 0
+            while (queue.isNotEmpty() && steps < 16) {
+                val cid = queue.removeFirst()
+                steps++
+                val c = nodeById[cid] ?: continue
+                if (c.target.isEditable || c.target.className.contains("EditText", ignoreCase = true)) {
+                    return emptyList()
+                }
+                val t = c.target.primaryText().trim()
+                if (t.isNotBlank()) texts += t
+                childrenByParent[cid].orEmpty().forEach { queue.add(it.id) }
+            }
+            return texts
+        }
+
+        for (node in panelNodes) {
+            if (!isCancelButton(node.target)) continue
+            val parent = node.parentId?.let { nodeById[it] }
+            val parentLower = parent?.target?.primaryText()?.trim()?.lowercase().orEmpty()
+            val promoteParent = !node.target.isClickable &&
+                parent != null &&
+                (parent.target.isClickable || parent.target.className.contains("Button", ignoreCase = true)) &&
+                parent.target.bounds.height in 36..360 &&
+                parent.target.bounds.width in 48..(maxScreenWidth * 0.85f).toInt() &&
+                !parentLower.contains("auto") &&
+                !parentLower.contains("cash")
+            val chosen = if (promoteParent && parent != null) {
+                parent.copy(
+                    target = parent.target.copy(
+                        text = parent.target.text.ifBlank { node.target.primaryText() }
+                    )
+                )
+            } else {
+                node
+            }
+            if (matchedIds.add(chosen.id)) {
+                results += chosen
+            }
+        }
+
+        // Compound WebView <button clickable=true text=""> with child texts like "Cancel" + "20.00 TZS"
+        for (node in panelNodes) {
+            if (node.id in matchedIds) continue
+            val t = node.target
+            if (!(t.isClickable || t.className.contains("Button", ignoreCase = true))) continue
+            if (t.isEditable || t.primaryText().isNotBlank()) continue
+            if (t.bounds.width < 48 || t.bounds.width > (maxScreenWidth * 0.85f).toInt()) continue
+            if (t.bounds.height !in 36..360) continue
+            val childTexts = collectDescendantTexts(node.id)
+            if (childTexts.isEmpty()) continue
+            val combinedLower = childTexts.joinToString(" ").trim().lowercase()
+            val hasExplicitCancelChild = childTexts.any {
+                val c = it.trim().lowercase()
+                c == "cancel" || c == "cancel bet" || c.startsWith("cancel ") || c.startsWith("cancel\n") || c.startsWith("cancel\r")
+            } || combinedLower == "cancel" || combinedLower == "cancel bet" || combinedLower.startsWith("cancel ")
+            val excluded = combinedLower.contains("auto") || combinedLower.contains("cash") || combinedLower.contains("alarm")
+            if (hasExplicitCancelChild && !excluded && matchedIds.add(node.id)) {
+                results += node.copy(
+                    target = t.copy(text = childTexts.joinToString("\n"))
+                )
+            }
+        }
+
+        return results
+    }
+
     private fun isCancelButton(target: UiTarget): Boolean {
         val txt = target.primaryText().trim().lowercase()
         val id = target.viewId.lowercase()
-        return txt == "cancel" || txt.startsWith("cancel\n") || id.contains("cancel")
+        if (txt.contains("alarm") || id.contains("alarm")) return false
+        return txt == "cancel" ||
+            txt == "cancel bet" ||
+            txt.startsWith("cancel\n") ||
+            txt.startsWith("cancel\r") ||
+            txt.startsWith("cancel ") ||
+            (id.contains("cancel") && !txt.contains("auto") && !txt.contains("cash"))
     }
 
     private fun isStakeStepperMinus(target: UiTarget): Boolean {
@@ -902,12 +1110,13 @@ object AccessibilityController {
     ): String {
         val urlNode = nodes.firstOrNull {
             val t = it.target.primaryText().lowercase()
-            t.contains("betpawa") || t.contains("sportybet") || it.target.viewId.contains("url_bar")
+            t.contains("betpawa") || t.contains("sportybet") || t.contains("betway") || it.target.viewId.contains("url_bar")
         }
         val text = fullUrl ?: urlNode?.target?.primaryText().orEmpty()
         return when {
             text.contains("betpawa", ignoreCase = true) || platformHost?.contains("betpawa") == true -> "BetPawa"
             text.contains("sportybet", ignoreCase = true) || platformHost?.contains("sportybet") == true -> "SportyBet"
+            text.contains("betway", ignoreCase = true) || platformHost?.contains("betway") == true -> "Betway"
             !platformHost.isNullOrBlank() -> platformHost.take(28)
             text.isNotBlank() && text.contains(".") -> text.substringAfter("://", text).substringBefore("/").take(28)
             else -> "BetPawa"
@@ -1007,11 +1216,7 @@ object AccessibilityController {
             return PlatformScreenType.LOGIN_SCREEN
         }
 
-        val hasErrorOrLoading = joined.contains("loading") ||
-            joined.contains("please wait") ||
-            joined.contains("connecting") ||
-            joined.contains("reconnecting") ||
-            joined.contains("no internet") ||
+        val hasHardError = joined.contains("no internet") ||
             joined.contains("offline") ||
             joined.contains("connection lost") ||
             joined.contains("timed out") ||
@@ -1021,14 +1226,22 @@ object AccessibilityController {
             joined.contains("something went wrong") ||
             joined.contains("502") ||
             joined.contains("503") ||
-            joined.contains("504") ||
-            viewIds.any { it.contains("progress") || it.contains("spinner") || it.contains("loading") }
-        if (hasErrorOrLoading) {
+            joined.contains("504")
+        if (hasHardError) {
             return PlatformScreenType.LOADING_OR_ERROR
         }
 
         if (hasLobbyCards || joined.contains("popular games") || joined.contains("all games") || joined.contains("virtuals")) {
             return PlatformScreenType.GAME_LOBBY
+        }
+
+        val hasSoftLoading = joined.contains("loading") ||
+            joined.contains("please wait") ||
+            joined.contains("connecting") ||
+            joined.contains("reconnecting") ||
+            viewIds.any { it.contains("progress") || it.contains("spinner") || it.contains("loading") }
+        if (hasSoftLoading) {
+            return PlatformScreenType.LOADING_OR_ERROR
         }
 
         val urlPath = fullUrl?.substringAfter("://", "")?.substringAfter('/', "")?.substringBefore('?').orEmpty()
@@ -1067,7 +1280,7 @@ object AccessibilityController {
         nodes: List<ScannedNode>,
         betButton: UiTarget?
     ): Pair<Double?, String> {
-        val currencies = listOf("TZS", "KES", "UGX", "GHS", "ZMW", "NGN", "USD", "EUR")
+        val currencies = listOf("TZS", "KES", "UGX", "GHS", "ZMW", "NGN", "ZAR", "BWP", "USD", "EUR")
         var detectedCurrency = "TZS"
         if (betButton != null) {
             val betText = betButton.primaryText().uppercase()
@@ -1083,13 +1296,29 @@ object AccessibilityController {
             val matchedCurrency = currencies.firstOrNull { upper.contains(it) }
             if (matchedCurrency != null && !upper.contains("BET")) {
                 detectedCurrency = matchedCurrency
-                val parsed = parseNumericValue(text)
+                val parsed = com.example.service.ocr.OcrNumberParser.parseAmount(text) ?: parseNumericValue(text)
                 if (parsed != null) return parsed to detectedCurrency
             }
             if (node.target.viewId.contains("balance", ignoreCase = true)) {
-                val parsed = parseNumericValue(text)
+                val parsed = com.example.service.ocr.OcrNumberParser.parseAmount(text) ?: parseNumericValue(text)
                 if (parsed != null) return parsed to detectedCurrency
             }
+        }
+        // Additive fallback (only reached when legacy rules found nothing): separated currency/amount nodes and
+        // European/space-separated formats such as "1.234,50" or "1 234,50".
+        val lowered = { n: ScannedNode -> n.target.primaryText().lowercase() }
+        val skipWords = listOf("bet", "win", "cash", "auto", "stake", "bonus")
+        val labelled = headerNodes.firstOrNull { lowered(it).contains("balance") }
+        val pool = if (labelled != null) {
+            headerNodes.filter { abs(it.target.bounds.centerY - labelled.target.bounds.centerY) <= 60f || it === labelled }
+        } else headerNodes.filter { com.example.service.ocr.OcrNumberParser.currencyOf(it.target.primaryText()) != null }
+        for (node in pool.filter { n -> skipWords.none { lowered(n).contains(it) } }) {
+            val parsed = com.example.service.ocr.OcrNumberParser.parseAmount(
+                node.target.primaryText().replace(Regex("(?i)balance"), " ")
+            ) ?: continue
+            val cur = com.example.service.ocr.OcrNumberParser.currencyOf(node.target.primaryText())
+                ?: pool.firstNotNullOfOrNull { com.example.service.ocr.OcrNumberParser.currencyOf(it.target.primaryText()) }
+            return parsed to (cur ?: detectedCurrency)
         }
         return null to detectedCurrency
     }
@@ -1112,7 +1341,8 @@ object AccessibilityController {
         visibleNodes: List<ScannedNode>,
         betButton: UiTarget?,
         cancelButton: UiTarget?,
-        panelButtonsTopY: Int?
+        panelButtonsTopY: Int?,
+        cashOutButton: UiTarget? = null
     ): PhaseMultiplierAnalysis {
         var flewAway = false
         var waitingForNext = false
@@ -1247,7 +1477,7 @@ object AccessibilityController {
 
         val phase = when {
             flewAway -> GamePhase.CRASHED
-            liveMultiplier != null && !waitingForNext -> GamePhase.IN_FLIGHT
+            (liveMultiplier != null || cashOutButton != null) && !waitingForNext -> GamePhase.IN_FLIGHT
             waitingForNext || betButton != null || cancelButton != null -> GamePhase.BETTING_OPEN
             else -> GamePhase.UNKNOWN
         }
@@ -1276,7 +1506,7 @@ object AccessibilityController {
         stageFloorY: Int
     ): AutoCashOutAndOutcome {
         val autoCashLabel = panelNodes.firstOrNull { node ->
-            val txt = node.target.primaryText().lowercase()
+            val txt = node.target.primaryText().lowercase().replace("-", " ")
             val id = node.target.viewId.lowercase()
             (txt.contains("auto cash") || txt.contains("autocash") ||
                 id.contains("auto_cash") || id.contains("autocash")) &&
@@ -1308,13 +1538,13 @@ object AccessibilityController {
             } else {
                 val explicitTextSwitch = rowNodes.firstOrNull { n ->
                     val t = n.target.primaryText().trim().lowercase()
-                    t == "on" || t == "off"
+                    t == "on" || t == "off" || t == "enabled" || t == "disabled"
                 }
                 if (explicitTextSwitch != null) {
                     autoSwitchTarget = explicitTextSwitch.target
                     val t = explicitTextSwitch.target.primaryText().trim().lowercase()
-                    if (t == "on") autoState = SwitchState.ON
-                    else if (t == "off") autoState = SwitchState.OFF
+                    if (t == "on" || t == "enabled") autoState = SwitchState.ON
+                    else if (t == "off" || t == "disabled") autoState = SwitchState.OFF
                 }
             }
 
@@ -1329,11 +1559,15 @@ object AccessibilityController {
                     !lower.contains("bet") &&
                     lower != "-" && lower != "+" && lower != "−" &&
                     (t.isEditable || idLower.contains("cashout") || idLower.contains("target") ||
-                        ANY_MULTIPLIER_REGEX.containsMatchIn(lower) || parseNumericValue(lower) != null)
+                        ANY_MULTIPLIER_REGEX.containsMatchIn(lower) ||
+                        com.example.service.ocr.OcrNumberParser.parseTargetValue(lower) != null ||
+                        parseNumericValue(lower) != null)
             }
             autoTargetField = targetCandidate?.target
-            autoTarget = targetCandidate?.let { parseNumericValue(it.target.primaryText()) }
-                ?.takeIf { it >= 1.01 }
+            autoTarget = targetCandidate?.let {
+                com.example.service.ocr.OcrNumberParser.parseTargetValue(it.target.primaryText())
+                    ?: parseNumericValue(it.target.primaryText())
+            }?.takeIf { it >= 1.01 }
         }
 
         val bannerPool = visibleNodes.filter { node ->

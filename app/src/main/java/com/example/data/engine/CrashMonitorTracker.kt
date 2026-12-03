@@ -40,8 +40,17 @@ class CrashMonitorTracker {
     private var pendingCrashFromBanner: Double? = null
     private var lastBannerCrashRecordedAtMs: Long = 0L
     private var initialBannerObserved: Boolean = false
+    private var lastRecordedCrash: Double? = null
+    private var lastRecordedAtMs: Long = 0L
+
+    /** A round lasts several seconds; the same value recorded again within this window is the same crash. */
+    private fun isDuplicateRecord(value: Double, nowMs: Long): Boolean =
+        lastRecordedCrash != null && abs(lastRecordedCrash!! - value) < 0.009 &&
+            (nowMs - lastRecordedAtMs) in 0..DUPLICATE_WINDOW_MS
 
     fun resetSession() {
+        lastRecordedCrash = null
+        lastRecordedAtMs = 0L
         status = CrashMonitorStatus.IDLE
         monitoredCrashCount = 0
         latestCrashMultiplier = null
@@ -106,11 +115,14 @@ class CrashMonitorTracker {
                         var consumedPending = false
 
                         for (crashMult in chronologicalNew) {
+                            if (isDuplicateRecord(crashMult, nowMs)) continue
                             if (withinWindow && !consumedPending && pending != null && abs(pending - crashMult) < 0.009) {
                                 consumedPending = true
                                 continue
                             }
                             newlyRecorded += crashMult
+                            lastRecordedCrash = crashMult
+                            lastRecordedAtMs = nowMs
                             monitoredCrashCount++
                             latestCrashMultiplier = crashMult
                             status = CrashMonitorStatus.TRACKING_LIVE
@@ -149,12 +161,14 @@ class CrashMonitorTracker {
                     abs(pendingCrashFromBanner!! - bannerCrash) < 0.009 &&
                     (nowMs - lastBannerCrashRecordedAtMs) < 15_000L
 
-                if (bannerCrash != null && !alreadyPending &&
+                if (bannerCrash != null && !alreadyPending && !isDuplicateRecord(bannerCrash, nowMs) &&
                     (previousPhase != GamePhase.CRASHED || pendingCrashFromBanner == null)
                 ) {
                     pendingCrashFromBanner = bannerCrash
                     lastBannerCrashRecordedAtMs = nowMs
                     newlyRecorded += bannerCrash
+                    lastRecordedCrash = bannerCrash
+                    lastRecordedAtMs = nowMs
                     monitoredCrashCount++
                     latestCrashMultiplier = bannerCrash
                     status = CrashMonitorStatus.TRACKING_LIVE
@@ -234,6 +248,10 @@ class CrashMonitorTracker {
     }
 
     private fun approxEq(a: Double, b: Double): Boolean = abs(a - b) < 0.009
+
+    private companion object {
+        const val DUPLICATE_WINDOW_MS = 4_000L
+    }
 
     private fun formatMult(v: Double): String = String.format(java.util.Locale.US, "%.2f", v)
 }

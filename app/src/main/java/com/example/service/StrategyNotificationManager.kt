@@ -178,13 +178,14 @@ object AlarmAudioController {
         context: Context?,
         settings: NotificationSettings,
         title: String = "Signal Detected — Pattern Match",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        bypassAlarmProfileGates: Boolean = false
     ) {
-        if (!settings.highPriorityAlarmEnabled) {
+        if (!bypassAlarmProfileGates && !settings.highPriorityAlarmEnabled) {
             _lastAudioStatus.value = "Signal alarm disabled in profile."
             return
         }
-        if (isAlarmSnoozed(nowMs)) {
+        if (!bypassAlarmProfileGates && isAlarmSnoozed(nowMs)) {
             _lastAudioStatus.value = "Signal alarm snoozed."
             return
         }
@@ -193,7 +194,7 @@ object AlarmAudioController {
             _activeAlarmTitle.value = title
             return
         }
-        if (AndroidSystemNotificationDispatcher.isDoNotDisturbBlocking(context, NotificationPriorityLevel.URGENT)) {
+        if (!bypassAlarmProfileGates && AndroidSystemNotificationDispatcher.isDoNotDisturbBlocking(context, NotificationPriorityLevel.URGENT)) {
             _lastAudioStatus.value = "Do Not Disturb active on device; alarm audio suppressed."
             return
         }
@@ -254,6 +255,14 @@ object AlarmAudioController {
         }
 
         val uri = resolveSoundUri(settings.alarmSoundUri, isAlarm = true)
+            ?: if (bypassAlarmProfileGates) {
+                android.provider.Settings.System.DEFAULT_ALARM_ALERT_URI
+                    ?: android.provider.Settings.System.DEFAULT_NOTIFICATION_URI
+                    ?: android.provider.Settings.System.DEFAULT_RINGTONE_URI
+            } else {
+                null
+            }
+        val shouldRepeat = settings.alarmRepeated || bypassAlarmProfileGates
         if (uri != null && alarmVol > 0) {
             runCatching {
                 val player = MediaPlayer().apply {
@@ -264,9 +273,9 @@ object AlarmAudioController {
                             .build()
                     )
                     setDataSource(context.applicationContext, uri)
-                    isLooping = settings.alarmRepeated
+                    isLooping = shouldRepeat
                     setOnCompletionListener {
-                        if (!settings.alarmRepeated) {
+                        if (!shouldRepeat) {
                             stopAlarm(context)
                         }
                     }
@@ -284,8 +293,13 @@ object AlarmAudioController {
             }
         }
 
-        if (settings.alarmVibrationPattern != "NONE") {
-            triggerVibration(context, settings.alarmVibrationPattern, repeat = settings.alarmRepeated)
+        val effectiveVibratePattern = if (bypassAlarmProfileGates && settings.alarmVibrationPattern == "NONE") {
+            "DISTINCTIVE"
+        } else {
+            settings.alarmVibrationPattern
+        }
+        if (effectiveVibratePattern != "NONE") {
+            triggerVibration(context, effectiveVibratePattern, repeat = shouldRepeat)
         }
 
         val maxDurationMs = settings.alarmMaxDurationMinutes.coerceIn(1, 30) * 60_000L

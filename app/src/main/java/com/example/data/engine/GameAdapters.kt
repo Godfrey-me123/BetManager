@@ -43,6 +43,7 @@ class AviatorGameAdapter : GameAdapter {
     override val supportedPlatforms: List<String> = listOf(
         "SportyBet",
         "BetPawa",
+        "Betway",
         "Chrome Web",
         "Mobile Browser",
         "Spribe Aviator"
@@ -62,11 +63,21 @@ class AviatorGameAdapter : GameAdapter {
             lowerUrl.contains("spribe") ||
             lowerUrl.contains("betpawa") ||
             lowerUrl.contains("sportybet") ||
+            lowerUrl.contains("betway") ||
             combined.contains("aviator") ||
             combined.contains("spribe") ||
             combined.contains("flew away") ||
             lowerPkg.contains("betpawa") ||
-            lowerPkg.contains("sportybet")
+            lowerPkg.contains("sportybet") ||
+            lowerPkg.contains("betway")
+    }
+
+    companion object {
+        /** True when the screen belongs to Betway. BetPawa rules are untouched; Betway only adds a profile id. */
+        fun isBetway(packageName: String, url: String?, pageHints: List<String> = emptyList()): Boolean {
+            val hay = (listOf(packageName, url.orEmpty()) + pageHints).joinToString(" ").lowercase(Locale.US)
+            return hay.contains("betway") && !hay.contains("betpawa")
+        }
     }
 }
 

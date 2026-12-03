@@ -1212,7 +1212,9 @@ class PatternDetectionEngine {
                 isMatched = matched >= total,
                 signalStage = stage,
                 statusText = "${strategy.name}: $matched/$total (${strategy.summaryDescription()})",
-                triggerSignature = sig
+                triggerSignature = sig,
+                strategyDbId = strategy.id,
+                canonicalStrategyId = canonicalId
             )
         }
 
@@ -1242,7 +1244,9 @@ class PatternDetectionEngine {
                         isMatched = streak >= req,
                         signalStage = stage,
                         statusText = "${strategy.name}: ${streak.coerceAtMost(req)}/$req (${cond.summaryText()})",
-                        triggerSignature = sig
+                        triggerSignature = sig,
+                        strategyDbId = strategy.id,
+                        canonicalStrategyId = canonicalId
                     )
                 } else {
                     val mults = scoped.map { cr ->
@@ -1258,7 +1262,12 @@ class PatternDetectionEngine {
                             dedupKey = cr.dedupKey
                         )
                     }
-                    val firstCond = cond ?: return PatternProgress(ruleName = strategy.name, statusText = strategy.summaryDescription())
+                    val firstCond = cond ?: return PatternProgress(
+                        ruleName = strategy.name,
+                        statusText = strategy.summaryDescription(),
+                        strategyDbId = strategy.id,
+                        canonicalStrategyId = canonicalId
+                    )
                     val cp = evaluateCondition(firstCond, mults, nowMs)
                     PatternProgress(
                         ruleName = strategy.name,
@@ -1271,7 +1280,9 @@ class PatternDetectionEngine {
                             else -> PatternSignalStage.NONE
                         },
                         statusText = "${strategy.name}: ${cp.matchedCount}/${cp.requiredCount.coerceAtLeast(1)}",
-                        triggerSignature = sig
+                        triggerSignature = sig,
+                        strategyDbId = strategy.id,
+                        canonicalStrategyId = canonicalId
                     )
                 }
             }
@@ -1305,7 +1316,9 @@ class PatternDetectionEngine {
                     isMatched = matched >= req && strategy.currentlyReached,
                     signalStage = stage,
                     statusText = "${strategy.name}: $matched/$req (${strategy.summaryDescription()})",
-                    triggerSignature = sig
+                    triggerSignature = sig,
+                    strategyDbId = strategy.id,
+                    canonicalStrategyId = canonicalId
                 )
             }
 
@@ -1320,7 +1333,9 @@ class PatternDetectionEngine {
                     else -> PatternSignalStage.NONE
                 },
                 statusText = "${strategy.name}: ${strategy.summaryDescription()}",
-                triggerSignature = sig
+                triggerSignature = sig,
+                strategyDbId = strategy.id,
+                canonicalStrategyId = canonicalId
             )
         }
     }

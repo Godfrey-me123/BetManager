@@ -19,6 +19,7 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.engine.AutomationEngine
 import com.example.data.engine.BetHandAction
+import com.example.data.engine.CashOutHandStage
 import com.example.data.engine.FloatingHandState
 import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
@@ -140,6 +141,14 @@ class TimedAutoCashOutTest {
             focusedTarget = focusedTarget?.copy(text = text)
             return true
         }
+
+        var externalWindowAtReturn: Boolean = true
+        var detectedCashOutTargetOverride: com.example.service.DetectedCashOutTarget? = null
+
+        override fun hasExternalWindowAt(bounds: RectBounds): Boolean = externalWindowAtReturn
+
+        override fun detectCashOutTargetAt(handBounds: RectBounds): com.example.service.DetectedCashOutTarget? =
+            detectedCashOutTargetOverride
 
         override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
             gestureTaps += x to y
@@ -348,7 +357,9 @@ class TimedAutoCashOutTest {
         composeRule.onNodeWithTag("timed_cashout_toggle").assertIsOff()
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("timed_cashout_seconds_input"))
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("timed_cashout_seconds_input").assertTextContains("6")
+        composeRule.onNodeWithTag("timed_cashout_seconds_input")
+            .assertTextContains("Cashout Time (seconds)", substring = true)
+            .assertTextContains("6")
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("save_settings_button"))
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("save_settings_button").performClick()
@@ -1153,6 +1164,344 @@ class TimedAutoCashOutTest {
 
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(10.0, engine.state.value.currentStake, 0.001)
+        } finally {
+            cleanupTest(engineScope, db)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scenarios 15-17: Separate CASHOUT HAND calibration, Canvas timed cashout & manual tap
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `test 15 separate CASHOUT hand calibrates pre-flight without tapping Bet and runs Canvas timed cashout independently`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = newDb(app)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engineScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val platform = FakeTimedPlatform { testScheduler.currentTime }
+            val config = StrategyConfig(
+                baseStake = 10.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                timedAutoCashOutEnabled = true,
+                timedAutoCashOutSeconds = 6.0,
+                scanHeartbeatMs = 60_000L
+            )
+            val (repo, engine) = startEngineAndConfirmBet(app, db, config, testScheduler, engineScope, platform)
+            assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
+
+            // Drop CASHOUT hand over the game window before Cash Out button node appears (Canvas/pre-flight):
+            // Must calibrate coordinates ONLY and NEVER tap Bet or disturb BET hand action!
+            val canvasCashOutDrop = RectBounds(680, 1120, 820, 1220)
+            var dragResult: Pair<Boolean, String>? = null
+            engine.onCashOutHandDraggedAndDropped(canvasCashOutDrop) { ok, msg ->
+                dragResult = ok to msg
+            }
+            pumpUntil(testScheduler) { dragResult != null }
+            assertTrue("Drag over game surface must succeed calibration", dragResult!!.first)
+            assertTrue(engine.state.value.cashOutTargetDetected)
+            assertNotNull(repo.getCalibratedCashOutBounds())
+            assertTrue(platform.gestureTaps.isEmpty())
+            assertEquals(BetHandAction.BET, engine.state.value.handAction)
+
+            // Plane flies on Canvas/WebView with NO accessible cashOutButton node -> calibrated CASHOUT hand taps coordinate at 6s!
+            platform.currentScreen = flightMap(
+                ts = testScheduler.currentTime,
+                liveMult = 1.00,
+                hasCashOutButton = false
+            )
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+
+            platform.currentScreen = flightMap(
+                ts = testScheduler.currentTime,
+                liveMult = 1.04,
+                hasCashOutButton = false
+            )
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+
+            advanceTimeBy(6_000L)
+            platform.currentScreen = flightMap(
+                ts = testScheduler.currentTime,
+                liveMult = 2.20,
+                hasCashOutButton = false
+            )
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) { platform.gestureTaps.isNotEmpty() }
+
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals(canvasCashOutDrop.centerX, platform.gestureTaps.first().first, 1f)
+            assertEquals(canvasCashOutDrop.centerY, platform.gestureTaps.first().second, 1f)
+            assertEquals(BetHandAction.BET, engine.state.value.handAction)
+        } finally {
+            cleanupTest(engineScope, db)
+        }
+    }
+
+    @Test
+    fun `test 16 manual CASHOUT hand tap cashes out during flight and invalidates timed cashout timer`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = newDb(app)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engineScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val platform = FakeTimedPlatform { testScheduler.currentTime }
+            val config = StrategyConfig(
+                baseStake = 10.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                timedAutoCashOutEnabled = true,
+                timedAutoCashOutSeconds = 6.0,
+                scanHeartbeatMs = 60_000L
+            )
+            val (_, engine) = startEngineAndConfirmBet(app, db, config, testScheduler, engineScope, platform)
+
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 1.05, hasCashOutButton = true)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+            assertEquals(FloatingHandState.READY, engine.state.value.cashOutHandState)
+
+            // User taps CASHOUT hand manually at 2s -> fires once and invalidates 6s timer
+            advanceTimeBy(2_000L)
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 1.55, hasCashOutButton = true)
+            var manualRes: Pair<Boolean, String>? = null
+            engine.triggerManualHandCashOut { ok, msg -> manualRes = ok to msg }
+            pumpUntil(testScheduler) { manualRes != null }
+            assertTrue(manualRes!!.first)
+            assertEquals(1, platform.clickedNodes.count { it == "cashout_btn" })
+
+            // Advance past 6s -> timed cashout must NOT fire a duplicate click
+            advanceTimeBy(5_000L)
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 2.80, hasCashOutButton = true)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+            assertEquals(1, platform.clickedNodes.count { it == "cashout_btn" })
+        } finally {
+            cleanupTest(engineScope, db)
+        }
+    }
+
+    @Test
+    fun `test 17 AccessibilityController detectCashOutTargetAt picks Cash Out button and rejects Auto Cash Out and Bet`() {
+        val nodes = listOf(
+            ScannedNode(
+                id = "root",
+                target = UiTarget("root", RectBounds(0, 0, 1080, 2400), isVisible = true),
+                parentId = null,
+                treeOrder = 0
+            ),
+            ScannedNode(
+                id = "auto_switch",
+                target = UiTarget("auto_switch", RectBounds(520, 960, 740, 1030), text = "Auto Cash Out", isClickable = true, isVisible = true),
+                parentId = "root",
+                treeOrder = 1
+            ),
+            ScannedNode(
+                id = "bet_btn",
+                target = UiTarget("bet_btn", RectBounds(60, 1100, 480, 1240), text = "Bet 10.00 TZS", className = "android.widget.Button", isClickable = true, isVisible = true),
+                parentId = "root",
+                treeOrder = 2
+            ),
+            ScannedNode(
+                id = "cash_parent",
+                target = UiTarget("cash_parent", RectBounds(540, 1100, 980, 1240), text = "", className = "android.widget.Button", isClickable = true, isVisible = true),
+                parentId = "root",
+                treeOrder = 3
+            ),
+            ScannedNode(
+                id = "cash_label",
+                target = UiTarget("cash_label", RectBounds(560, 1120, 960, 1220), text = "Cash Out 240.00", isClickable = false, isVisible = true),
+                parentId = "cash_parent",
+                treeOrder = 4
+            )
+        )
+
+        val rejectedAuto = AccessibilityController.detectCashOutTargetAtHand(
+            handBounds = RectBounds(530, 965, 730, 1025),
+            nodes = nodes
+        )
+        assertNull("Auto Cash Out label must be rejected", rejectedAuto)
+
+        val rejectedBet = AccessibilityController.detectCashOutTargetAtHand(
+            handBounds = RectBounds(80, 1110, 460, 1230),
+            nodes = nodes
+        )
+        assertNull("Bet button must be rejected", rejectedBet)
+
+        val matchedCash = AccessibilityController.detectCashOutTargetAtHand(
+            handBounds = RectBounds(560, 1120, 940, 1220),
+            nodes = nodes
+        )
+        assertNotNull("Compound Cash Out button must be matched", matchedCash)
+        assertEquals("cash_parent", matchedCash?.cashOutButton?.nodeId)
+    }
+
+    @Test
+    fun `test 18 CASHOUT hand state machine transitions all 6 stages and resets cleanly on new round`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = newDb(app)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engineScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val platform = FakeTimedPlatform { testScheduler.currentTime }
+            val config = StrategyConfig(
+                baseStake = 10.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                timedAutoCashOutEnabled = true,
+                timedAutoCashOutSeconds = 6.0,
+                scanHeartbeatMs = 60_000L
+            )
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            runBlocking {
+                repo.ensureInitialized()
+                repo.saveConfig(config.normalized())
+            }
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, engineScope, elapsedRealtimeProvider = { testScheduler.currentTime })
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+            engine.start()
+            pumpUntil(testScheduler) { engine.state.value.isRunning }
+
+            // 1. Before confirmed bet -> WAITING_FOR_CONFIRMED_BET
+            assertEquals(CashOutHandStage.WAITING_FOR_CONFIRMED_BET, engine.state.value.cashOutHandStage)
+
+            // Confirm bet via BET HAND (never triggers cashout)
+            platform.currentScreen = bettingMap(testScheduler.currentTime)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) {
+                platform.clickedNodes.any { it == "bet_btn" } && engine.hasActiveBetLock()
+            }
+            assertEquals(0, platform.clickedNodes.count { it == "cashout_btn" })
+
+            // 2. Bet confirmed while BETTING_OPEN -> WAITING_FOR_ACTIVE_FLIGHT
+            assertEquals(CashOutHandStage.WAITING_FOR_ACTIVE_FLIGHT, engine.state.value.cashOutHandStage)
+
+            // 3. Flight started at static 1.00x -> WAITING_FOR_MOVING_MULTIPLIER
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 1.00)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+            assertEquals(CashOutHandStage.WAITING_FOR_MOVING_MULTIPLIER, engine.state.value.cashOutHandStage)
+
+            // 4. Multiplier begins moving upward -> COUNTDOWN_RUNNING
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 1.05)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+            assertEquals(CashOutHandStage.COUNTDOWN_RUNNING, engine.state.value.cashOutHandStage)
+
+            // 5. Countdown completes -> CASHOUT_EXECUTED (only 1 click)
+            advanceTimeBy(6_000L)
+            platform.currentScreen = flightMap(testScheduler.currentTime, liveMult = 2.10)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) { engine.state.value.cashOutHandStage == CashOutHandStage.CASHOUT_EXECUTED }
+            assertEquals(1, platform.clickedNodes.count { it == "cashout_btn" })
+
+            // Round ends -> New round BETTING_OPEN with no bet yet resets stage to WAITING_FOR_CONFIRMED_BET
+            advanceTimeBy(1_500L)
+            platform.currentScreen = crashedMap(testScheduler.currentTime, crashMult = 2.60, cashedOutMult = 2.10, winBannerAmount = 21.0)
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) { !engine.hasActiveBetLock() }
+
+            platform.currentScreen = bettingMap(testScheduler.currentTime + 1_000L, ribbon = listOf(2.60, 2.40, 3.10))
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = false)
+            runCurrent()
+            assertEquals(CashOutHandStage.WAITING_FOR_CONFIRMED_BET, engine.state.value.cashOutHandStage)
+
+            // Also verify Round 2 early crash before cashout sets ROUND_ENDED_OR_CANCELLED then resets on next BETTING_OPEN
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) { platform.clickedNodes.count { it == "bet_btn" } == 2 && engine.hasActiveBetLock() }
+            platform.currentScreen = flightMap(testScheduler.currentTime + 2_000L, liveMult = 1.05, ribbon = listOf(2.60, 2.40, 3.10))
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            runCurrent()
+            assertEquals(CashOutHandStage.COUNTDOWN_RUNNING, engine.state.value.cashOutHandStage)
+
+            advanceTimeBy(2_000L)
+            platform.currentScreen = crashedMap(testScheduler.currentTime, crashMult = 1.25, priorRibbon = listOf(2.60, 2.40, 3.10))
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = true)
+            pumpUntil(testScheduler) { !engine.hasActiveBetLock() }
+            assertEquals(CashOutHandStage.ROUND_ENDED_OR_CANCELLED, engine.state.value.cashOutHandStage)
+
+            // Verify manual CASHOUT hand tap outside flight never places a bet
+            platform.currentScreen = bettingMap(testScheduler.currentTime + 1_000L, ribbon = listOf(1.25, 2.60, 2.40))
+            engine.processScreenMap(platform.currentScreen!!, allowAutoBet = false)
+            runCurrent()
+            assertEquals(CashOutHandStage.WAITING_FOR_CONFIRMED_BET, engine.state.value.cashOutHandStage)
+            var tapOutsideFlight: Pair<Boolean, String>? = null
+            engine.triggerManualHandCashOut { ok, msg -> tapOutsideFlight = ok to msg }
+            pumpUntil(testScheduler) { tapOutsideFlight != null }
+            assertFalse(tapOutsideFlight!!.first)
+            assertEquals(2, platform.clickedNodes.count { it == "bet_btn" })
+        } finally {
+            cleanupTest(engineScope, db)
+        }
+    }
+
+    @Test
+    fun `test 19 manual CASHOUT hand clicks during Canvas flight and 2-panel Aviator without phase blocker`() = runTest {
+        // 1) AccessibilityController classifies IN_FLIGHT when Cash Out button is visible without live multiplier node
+        val twoPanelNodes = listOf(
+            ScannedNode("root", UiTarget("root", RectBounds(0, 0, 1080, 2400), isVisible = true)),
+            ScannedNode(
+                "cash1",
+                UiTarget("cash1", RectBounds(520, 1080, 980, 1210), text = "Cash Out 185.00", className = "android.widget.Button", isClickable = true, isVisible = true),
+                parentId = "root",
+                treeOrder = 1
+            ),
+            ScannedNode(
+                "bet2",
+                UiTarget("bet2", RectBounds(520, 1420, 980, 1550), text = "Bet 10.00", className = "android.widget.Button", isClickable = true, isVisible = true),
+                parentId = "root",
+                treeOrder = 2
+            )
+        )
+        val twoPanelMap = AccessibilityController.scanNodes(
+            packageName = "com.android.chrome",
+            nodes = twoPanelNodes,
+            preferredBetPanelBounds = RectBounds(520, 1420, 980, 1550),
+            preferredCashOutPanelBounds = RectBounds(520, 1080, 980, 1210)
+        )
+        assertEquals(GamePhase.IN_FLIGHT, twoPanelMap.phase)
+        assertEquals("cash1", twoPanelMap.cashOutButton?.nodeId)
+
+        // 2) Manual CASHOUT hand tap succeeds even if Canvas/WebView screen reports phase = UNKNOWN or Panel 2 betButton visible
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = newDb(app)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engineScope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            val platform = FakeTimedPlatform { testScheduler.currentTime }
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            runBlocking { repo.ensureInitialized() }
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, engineScope, elapsedRealtimeProvider = { testScheduler.currentTime })
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+
+            // Calibrate Panel 1 Cash Out coordinates while Panel 2 has a visible Bet button
+            val panel1CashSpot = RectBounds(680, 1080, 820, 1200)
+            var dragRes: Pair<Boolean, String>? = null
+            engine.onCashOutHandDraggedAndDropped(panel1CashSpot) { ok, msg -> dragRes = ok to msg }
+            pumpUntil(testScheduler) { dragRes != null }
+            assertTrue(dragRes!!.first)
+
+            platform.currentScreen = ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                gameName = "Aviator",
+                siteUrl = "Betway",
+                phase = GamePhase.UNKNOWN,
+                liveMultiplier = null,
+                betButton = UiTarget("bet2", RectBounds(520, 1420, 980, 1550), text = "Bet 10.00", isClickable = true),
+                cashOutButton = null,
+                ribbonMultipliers = listOf(1.90, 2.30)
+            )
+
+            var tapRes: Pair<Boolean, String>? = null
+            engine.triggerManualHandCashOut { ok, msg -> tapRes = ok to msg }
+            pumpUntil(testScheduler) { tapRes != null }
+            assertTrue("Manual CASHOUT hand tap must succeed without IN_FLIGHT blocker: ${tapRes!!.second}", tapRes!!.first)
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals(panel1CashSpot.centerX, platform.gestureTaps.first().first, 1f)
+            assertEquals(panel1CashSpot.centerY, platform.gestureTaps.first().second, 1f)
         } finally {
             cleanupTest(engineScope, db)
         }

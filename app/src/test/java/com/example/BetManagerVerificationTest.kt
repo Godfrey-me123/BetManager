@@ -425,7 +425,8 @@ class BetManagerVerificationTest {
                 phase = GamePhase.CRASHED,
                 lastCrashMultiplier = 3.50,
                 ribbonMultipliers = listOf(3.50, 1.50, 2.10),
-                autoCashOutState = SwitchState.UNREADABLE
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0
             )
             engine.handleScreenEvent(crashMap)
             runCurrent()
@@ -1124,7 +1125,10 @@ class BetManagerVerificationTest {
             currentRibbon = listOf(2.50, 3.00)
             engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = currentPhase, ribbonMultipliers = currentRibbon, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
-            assertFalse(engine.hasActiveBetLock())
+            // TAP_UNCERTAIN locks the same round against duplicate taps without settling or confirming
+            assertTrue(engine.hasActiveBetLock())
+            assertEquals(1000.0, engine.state.value.currentStake, 0.01)
+            assertEquals(0, engine.state.value.consecutiveLosses)
 
             // Crash arrives at 1.20x after unconfirmed bet -> must NOT double!
             testScheduler.advanceTimeBy(4000L)
@@ -1134,7 +1138,7 @@ class BetManagerVerificationTest {
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(0.0, repo.getTodayProfit(), 0.001)
-            assertTrue(repo.lastFiveBetResultsFlow.first().isEmpty())
+            assertTrue(repo.lastFiveBetResultsFlow.first().none { it.won != null })
 
             // Round flies passively (IN_FLIGHT), drains any in-flight unconfirmed polls cleanly before allowing confirmation
             currentPhase = GamePhase.IN_FLIGHT

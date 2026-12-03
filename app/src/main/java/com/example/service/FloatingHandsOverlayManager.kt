@@ -64,14 +64,22 @@ data class OverlayInfo(
     val alertVibrationEnabled: Boolean = true,
     val continuousRecoveryPinkAbove10x: Boolean = false,
     val isContinuousRecoveryActive: Boolean = false,
-    val continuousRecoveryStrategyName: String? = null
+    val continuousRecoveryStrategyName: String? = null,
+    val cashOutHandState: FloatingHandState = FloatingHandState.WAITING,
+    val cashOutTargetDetected: Boolean = false,
+    val cashOutTargetSummary: String = "",
+    val timedAutoCashOutEnabled: Boolean = false,
+    val timedAutoCashOutSeconds: Double = 6.0,
+    val gameExitAlarmEnabled: Boolean = true
 )
 
 /**
  * The BetManager floating overlay system (TYPE_ACCESSIBILITY_OVERLAY, needs no extra permission):
  *  1) Draggable Floating BET Hand: user drags it over the game's Bet button to detect the target
  *     and run the verified edit-stake + real Bet click flow (or taps it / enables Auto Bet).
- *  2) Compact "BM" Bubble (turns into 1-tap "STOP ALARM" when ringing) / Tabbed Expanded Panel
+ *  2) Draggable Floating CASHOUT Hand: user drags it over the game's Cash Out button to detect/calibrate
+ *     cashout coordinates, run Timed Auto Cashout, or tap manually to Cash Out.
+ *  3) Compact "BM" Bubble (turns into 1-tap "STOP ALARM" when ringing) / Tabbed Expanded Panel
  *     (Live / Strategy / Settings) so the user never has to leave the game to change Martingale,
  *     strategy rules, alarms, or silence active alarms. Full Screen opens only on explicit tap.
  */
@@ -94,7 +102,10 @@ class FloatingHandsOverlayManager(
     private val onTogglePreSignal: () -> Unit = {},
     private val onToggleAlertSound: () -> Unit = {},
     private val onToggleAlertVibration: () -> Unit = {},
-    private val onToggleContinuousRecovery: () -> Unit = {}
+    private val onToggleGameExitAlarm: () -> Unit = {},
+    private val onToggleContinuousRecovery: () -> Unit = {},
+    private val onCashOutHandTapped: () -> Unit = {},
+    private val onCashOutHandDraggedTo: (RectBounds) -> Unit = {}
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -104,10 +115,12 @@ class FloatingHandsOverlayManager(
     private var bubbleView: TextView? = null
     private var panelView: LinearLayout? = null
     private var betHandView: TextView? = null
+    private var cashOutHandView: TextView? = null
     private var expanded = false
     private var activeTab = OverlayTab.LIVE
     private var lastInfo = OverlayInfo()
     private var lastTapAtMs = 0L
+    private var lastCashOutTapAtMs = 0L
     private var wasRunning = false
 
     // panel widgets
@@ -153,6 +166,7 @@ class FloatingHandsOverlayManager(
     private var preSignalBtn: TextView? = null
     private var alertSoundBtn: TextView? = null
     private var alertVibrateBtn: TextView? = null
+    private var exitAlarmBtn: TextView? = null
     private var continuousRecoveryBtn: TextView? = null
 
     private val layoutParams = WindowManager.LayoutParams(
@@ -185,7 +199,24 @@ class FloatingHandsOverlayManager(
         y = saved.second
     }
 
-    val isVisible: Boolean get() = bubbleView != null || panelView != null || betHandView != null
+    private val cashOutHandLayoutParams = WindowManager.LayoutParams(
+        betHandSizePx,
+        betHandSizePx,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        val dm = context.resources.displayMetrics
+        val defaultX = (dm.widthPixels * 0.72f).toInt()
+        val defaultY = (dm.heightPixels * 0.44f).toInt()
+        val saved = repository.getCashOutHandPosition(defaultX, defaultY)
+        x = saved.first
+        y = saved.second
+    }
+
+    val isVisible: Boolean
+        get() = bubbleView != null || panelView != null || betHandView != null || cashOutHandView != null
 
     // ------------------------------------------------------------------ public
 
@@ -193,10 +224,30 @@ class FloatingHandsOverlayManager(
         if (!isVisible) {
             if (expanded) addPanel() else addBubble()
             addBetHand()
+            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled)
             applyInfo(lastInfo)
-        } else if (betHandView == null) {
-            addBetHand()
-            applyInfo(lastInfo)
+        } else {
+            var changed = false
+            if (betHandView == null) {
+                addBetHand()
+                changed = true
+            }
+            val hadCashOut = cashOutHandView != null
+            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled)
+            if (hadCashOut != (cashOutHandView != null)) {
+                changed = true
+            }
+            if (changed) {
+                applyInfo(lastInfo)
+            }
+        }
+    }
+
+    private fun syncCashOutHandVisibility(enabled: Boolean) {
+        if (enabled) {
+            if (cashOutHandView == null) addCashOutHand()
+        } else {
+            if (cashOutHandView != null) removeCashOutHand()
         }
     }
 
@@ -204,6 +255,7 @@ class FloatingHandsOverlayManager(
         applyKeepScreenAwakeFlag(false)
         removeMenuOverlay()
         removeBetHand()
+        removeCashOutHand()
     }
 
     fun setExpanded(value: Boolean) {
@@ -215,15 +267,25 @@ class FloatingHandsOverlayManager(
         applyInfo(lastInfo)
     }
 
-    fun setPassThrough(isPassThrough: Boolean) {
+    fun setPassThrough(
+        isPassThrough: Boolean,
+        betHandDim: Boolean = isPassThrough,
+        cashOutHandDim: Boolean = isPassThrough
+    ) {
         val applyAction = Runnable {
             applyPassThroughToView(betHandView, betHandLayoutParams, isPassThrough)
+            applyPassThroughToView(cashOutHandView, cashOutHandLayoutParams, isPassThrough)
             applyPassThroughToView(bubbleView, layoutParams, isPassThrough)
             applyPassThroughToView(panelView, layoutParams, isPassThrough)
             betHandView?.apply {
-                alpha = if (isPassThrough) 0.25f else 1.0f
-                scaleX = if (isPassThrough) 0.85f else 1.0f
-                scaleY = if (isPassThrough) 0.85f else 1.0f
+                alpha = if (betHandDim) 0.25f else 1.0f
+                scaleX = if (betHandDim) 0.85f else 1.0f
+                scaleY = if (betHandDim) 0.85f else 1.0f
+            }
+            cashOutHandView?.apply {
+                alpha = if (cashOutHandDim) 0.25f else 1.0f
+                scaleX = if (cashOutHandDim) 0.85f else 1.0f
+                scaleY = if (cashOutHandDim) 0.85f else 1.0f
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -272,6 +334,7 @@ class FloatingHandsOverlayManager(
 
     private fun applyKeepScreenAwakeFlag(enabled: Boolean) {
         applyFlagToWindow(betHandView, betHandLayoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
+        applyFlagToWindow(cashOutHandView, cashOutHandLayoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
         applyFlagToWindow(bubbleView, layoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
         applyFlagToWindow(panelView, layoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
     }
@@ -442,6 +505,77 @@ class FloatingHandsOverlayManager(
         hand.setOnTouchListener(betHandTouchListener(hand))
         runCatching { wm.addView(hand, betHandLayoutParams) }
         betHandView = hand
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun cashOutHandTouchListener(view: TextView): View.OnTouchListener {
+        var startX = 0
+        var startY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        val threshold = dp(8).toFloat()
+        return View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = cashOutHandLayoutParams.x
+                    startY = cashOutHandLayoutParams.y
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > threshold || abs(dy) > threshold) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        cashOutHandLayoutParams.x = startX + dx.toInt()
+                        cashOutHandLayoutParams.y = startY + dy.toInt()
+                        runCatching { wm.updateViewLayout(view, cashOutHandLayoutParams) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        repository.saveCashOutHandPosition(cashOutHandLayoutParams.x, cashOutHandLayoutParams.y)
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        val left = if (view.isAttachedToWindow) loc[0] else cashOutHandLayoutParams.x
+                        val top = if (view.isAttachedToWindow) loc[1] else cashOutHandLayoutParams.y
+                        val w = view.width.takeIf { it > 0 } ?: betHandSizePx
+                        val h = view.height.takeIf { it > 0 } ?: betHandSizePx
+                        onCashOutHandDraggedTo(RectBounds(left, top, left + w, top + h))
+                    } else {
+                        guardedCashOutTap(allowWhenReadyOrManual = true)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun addCashOutHand() {
+        val hand = TextView(context).apply {
+            text = "CASH\nDRAG"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(C_INK)
+            gravity = Gravity.CENTER
+            contentDescription = "Floating CASHOUT hand. Drag onto game Cash Out button or tap to cash out."
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(C_PANEL)
+                setStroke(dp(3), C_AMBER)
+            }
+        }
+        hand.setOnTouchListener(cashOutHandTouchListener(hand))
+        runCatching { wm.addView(hand, cashOutHandLayoutParams) }
+        cashOutHandView = hand
     }
 
     @SuppressLint("SetTextI18n")
@@ -700,6 +834,16 @@ class FloatingHandsOverlayManager(
         alertRow2.addView(alertVibrateBtn, weightParams(start = 4))
         setTab.addView(alertRow2)
 
+        exitAlarmBtn = button("Game Exit Alarm: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleGameExitAlarm()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        setTab.addView(exitAlarmBtn)
+
         setTab.addView(label("CONTINUOUS RECOVERY (PINK & ABOVE 10x)", 11f, C_INK_SOFT, bold = true).apply {
             setPadding(0, dp(10), 0, dp(4))
         })
@@ -769,6 +913,15 @@ class FloatingHandsOverlayManager(
         }
     }
 
+    private fun guardedCashOutTap(allowWhenReadyOrManual: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val canTap = allowWhenReadyOrManual || lastInfo.cashOutHandState == FloatingHandState.READY
+        if (canTap && now - lastCashOutTapAtMs > 400L) {
+            lastCashOutTapAtMs = now
+            onCashOutHandTapped()
+        }
+    }
+
     private fun removeMenuOverlay() {
         bubbleView?.let { runCatching { wm.removeView(it) } }
         panelView?.let { runCatching { wm.removeView(it) } }
@@ -785,6 +938,7 @@ class FloatingHandsOverlayManager(
         lossDoubleBtn = null; lossAddBtn = null; lossKeepBtn = null
         settingsStakeSummary = null; settingsStakeMinus = null; settingsStakePlus = null
         alarmHighSignalBtn = null; preSignalBtn = null; alertSoundBtn = null; alertVibrateBtn = null
+        exitAlarmBtn = null
         continuousRecoveryBtn = null
         lastRenderedRulesKey = ""
     }
@@ -794,10 +948,18 @@ class FloatingHandsOverlayManager(
         betHandView = null
     }
 
+    private fun removeCashOutHand() {
+        cashOutHandView?.let { runCatching { wm.removeView(it) } }
+        cashOutHandView = null
+    }
+
     // ------------------------------------------------------------------ updating
 
     @SuppressLint("SetTextI18n")
     private fun applyInfo(info: OverlayInfo) {
+        if (betHandView != null || bubbleView != null || panelView != null) {
+            syncCashOutHandVisibility(info.timedAutoCashOutEnabled)
+        }
         applyKeepScreenAwakeFlag(info.keepScreenAwake)
 
         bubbleView?.apply {
@@ -844,6 +1006,36 @@ class FloatingHandsOverlayManager(
                     info.handAutoBetEnabled && info.betTargetDetected -> if (shortStake.isNotBlank()) "AUTO\n$shortStake" else "AUTO\nWAIT"
                     info.betTargetDetected -> if (shortStake.isNotBlank()) "WAIT\n$shortStake" else "BET\nWAIT"
                     else -> "BET\nDRAG"
+                }
+            }
+        }
+
+        cashOutHandView?.apply {
+            val secLabel = if (info.timedAutoCashOutSeconds % 1.0 == 0.0) {
+                info.timedAutoCashOutSeconds.toInt().toString()
+            } else {
+                info.timedAutoCashOutSeconds.toString()
+            }
+            val (fill, stroke, textCol) = when {
+                info.cashOutHandState == FloatingHandState.LOCKED -> Triple(C_SOFT, C_GREY_DARK, C_INK_SOFT)
+                info.cashOutHandState == FloatingHandState.READY -> Triple(C_GREEN_SOFT, C_GREEN, C_GREEN_DARK)
+                info.timedAutoCashOutEnabled && info.cashOutTargetDetected -> Triple(C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK)
+                info.cashOutTargetDetected -> Triple(C_PANEL, C_GREEN, C_INK)
+                else -> Triple(C_PANEL, C_AMBER, C_INK)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fill)
+                setStroke(dp(3), stroke)
+            }
+            setTextColor(textCol)
+            text = when (info.cashOutHandState) {
+                FloatingHandState.LOCKED -> "CASH\nLOCK"
+                FloatingHandState.READY -> if (info.timedAutoCashOutEnabled) "CASH\n${secLabel}s" else "CASH\nTAP"
+                FloatingHandState.WAITING -> when {
+                    info.timedAutoCashOutEnabled && info.cashOutTargetDetected -> "AUTO\n${secLabel}s"
+                    info.cashOutTargetDetected -> "CASH\nWAIT"
+                    else -> "CASH\nDRAG"
                 }
             }
         }
@@ -1046,6 +1238,10 @@ class FloatingHandsOverlayManager(
             text = if (info.alertVibrationEnabled) "Vibrate: ON" else "Vibrate: OFF"
             stylePillButton(this, info.alertVibrationEnabled)
         }
+        exitAlarmBtn?.apply {
+            text = if (info.gameExitAlarmEnabled) "Game Exit Alarm: ON" else "Game Exit Alarm: OFF"
+            stylePillButton(this, info.gameExitAlarmEnabled)
+        }
         continuousRecoveryBtn?.apply {
             text = if (info.continuousRecoveryPinkAbove10x) {
                 "Cont. Rec (Pink & 10x): ON"
@@ -1054,6 +1250,18 @@ class FloatingHandsOverlayManager(
             }
             stylePillButton(this, info.continuousRecoveryPinkAbove10x)
         }
+    }
+
+    fun excludedBounds(): List<RectBounds> {
+        val out = mutableListOf<RectBounds>()
+        listOfNotNull(bubbleView, panelView, betHandView, cashOutHandView).forEach { v ->
+            if (v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0) {
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                out += RectBounds(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+            }
+        }
+        return out
     }
 
     private fun shortStakeAmount(stakeText: String): String {

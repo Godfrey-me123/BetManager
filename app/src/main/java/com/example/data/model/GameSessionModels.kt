@@ -40,7 +40,9 @@ data class PersistedBetSnapshot(
     val autoCashOutTargetAtBet: Double? = null,
     val observedCashOutMultiplier: Double? = null,
     val observedWinAmount: Double? = null,
-    val latestObservedBalance: Double? = null
+    val latestObservedBalance: Double? = null,
+    val strategyDbId: Long? = null,
+    val canonicalStrategyId: String? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("roundSignature", roundSignature)
@@ -55,6 +57,8 @@ data class PersistedBetSnapshot(
         put("observedCashOutMultiplier", observedCashOutMultiplier ?: JSONObject.NULL)
         put("observedWinAmount", observedWinAmount ?: JSONObject.NULL)
         put("latestObservedBalance", latestObservedBalance ?: JSONObject.NULL)
+        put("strategyDbId", strategyDbId ?: JSONObject.NULL)
+        put("canonicalStrategyId", canonicalStrategyId ?: JSONObject.NULL)
     }
 
     companion object {
@@ -76,7 +80,9 @@ data class PersistedBetSnapshot(
                 autoCashOutTargetAtBet = if (obj.isNull("autoCashOutTargetAtBet")) null else obj.optDouble("autoCashOutTargetAtBet"),
                 observedCashOutMultiplier = if (obj.isNull("observedCashOutMultiplier")) null else obj.optDouble("observedCashOutMultiplier"),
                 observedWinAmount = if (obj.isNull("observedWinAmount")) null else obj.optDouble("observedWinAmount"),
-                latestObservedBalance = if (obj.isNull("latestObservedBalance")) null else obj.optDouble("latestObservedBalance")
+                latestObservedBalance = if (obj.isNull("latestObservedBalance")) null else obj.optDouble("latestObservedBalance"),
+                strategyDbId = if (obj.isNull("strategyDbId")) null else obj.optLong("strategyDbId"),
+                canonicalStrategyId = obj.optString("canonicalStrategyId").takeIf { !obj.isNull("canonicalStrategyId") && it.isNotBlank() }
             )
         }
     }

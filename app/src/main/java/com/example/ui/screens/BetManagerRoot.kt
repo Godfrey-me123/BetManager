@@ -82,6 +82,7 @@ fun BetManagerRoot(
     val preSignalNotificationEnabled by viewModel.preSignalNotificationEnabled.collectAsStateWithLifecycle()
     val alertSoundEnabled by viewModel.alertSoundEnabled.collectAsStateWithLifecycle()
     val alertVibrationEnabled by viewModel.alertVibrationEnabled.collectAsStateWithLifecycle()
+    val gameExitAlarmEnabled by viewModel.gameExitAlarmEnabled.collectAsStateWithLifecycle()
 
     fun selectTab(tab: BetManagerTab) {
         navController.navigate(tab.route) {
@@ -215,6 +216,7 @@ fun BetManagerRoot(
                             preSignalNotificationEnabled = preSignalNotificationEnabled,
                             alertSoundEnabled = alertSoundEnabled,
                             alertVibrationEnabled = alertVibrationEnabled,
+                            gameExitAlarmEnabled = gameExitAlarmEnabled,
                             onBaseStakeChange = viewModel::updateBaseStake,
                             onAfterLossModeChange = viewModel::updateAfterLossMode,
                             onAddAmountChange = viewModel::updateAddAmount,
@@ -233,6 +235,7 @@ fun BetManagerRoot(
                             onTogglePreSignalNotification = viewModel::togglePreSignalNotification,
                             onToggleAlertSound = viewModel::toggleAlertSound,
                             onToggleAlertVibration = viewModel::toggleAlertVibration,
+                            onToggleGameExitAlarm = viewModel::toggleGameExitAlarm,
                             onToggleContinuousRecovery = viewModel::toggleContinuousRecoveryPinkAbove10x,
                             onToggleTimedAutoCashOut = viewModel::toggleTimedAutoCashOut,
                             onTimedAutoCashOutSecondsChange = viewModel::updateTimedAutoCashOutSeconds,

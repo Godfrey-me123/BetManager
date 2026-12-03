@@ -35,6 +35,10 @@ data class ClickResult(
         get() = outcome == ClickOutcome.CLICKED_NODE ||
             outcome == ClickOutcome.TAPPED_GESTURE ||
             outcome == ClickOutcome.SKIPPED_DEBOUNCE
+
+    val isDispatched: Boolean
+        get() = outcome == ClickOutcome.CLICKED_NODE ||
+            outcome == ClickOutcome.TAPPED_GESTURE
 }
 
 data class FieldEntryResult(
@@ -53,7 +57,12 @@ interface DriverPlatform {
     val preferRealTouchGesture: Boolean get() = false
     fun scanScreen(): ScreenMap
     fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap = scanScreen()
+    fun scanScreenWithPanels(
+        preferredBetPanelBounds: RectBounds?,
+        preferredCashOutPanelBounds: RectBounds?
+    ): ScreenMap = scanScreenWithPanel(preferredBetPanelBounds)
     fun detectBetTargetAt(handBounds: RectBounds): DetectedHandTarget? = null
+    fun detectCashOutTargetAt(handBounds: RectBounds): DetectedCashOutTarget? = null
     fun hasExternalWindowAt(bounds: RectBounds): Boolean = false
     fun findNode(query: String, editableOnly: Boolean): UiTarget?
     fun findFocusedInput(): UiTarget?
@@ -84,19 +93,31 @@ class AndroidAccessibilityPlatform(
 
     override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
 
-    override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap {
+    override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap =
+        scanScreenWithPanels(preferredBetPanelBounds, null)
+
+    override fun scanScreenWithPanels(
+        preferredBetPanelBounds: RectBounds?,
+        preferredCashOutPanelBounds: RectBounds?
+    ): ScreenMap {
         val (detectedPkg, captured, hasIme) = captureCurrentNodes()
         return AccessibilityController.scanNodes(
             packageName = detectedPkg,
             nodes = captured,
             hasImeWindow = hasIme,
-            preferredBetPanelBounds = preferredBetPanelBounds
+            preferredBetPanelBounds = preferredBetPanelBounds,
+            preferredCashOutPanelBounds = preferredCashOutPanelBounds
         )
     }
 
     override fun detectBetTargetAt(handBounds: RectBounds): DetectedHandTarget? {
         val (_, captured, _) = captureCurrentNodes()
         return AccessibilityController.detectBetTargetAtHand(handBounds, captured)
+    }
+
+    override fun detectCashOutTargetAt(handBounds: RectBounds): DetectedCashOutTarget? {
+        val (_, captured, _) = captureCurrentNodes()
+        return AccessibilityController.detectCashOutTargetAtHand(handBounds, captured)
     }
 
     override fun hasExternalWindowAt(bounds: RectBounds): Boolean {
@@ -301,11 +322,11 @@ class AndroidAccessibilityPlatform(
             onPassThroughRequested?.invoke(true)
             if (onPassThroughRequested != null) {
                 // Allow SurfaceFlinger / WindowManager enough time to commit FLAG_NOT_TOUCHABLE
-                delay(120L)
+                delay(65L)
             }
             try {
                 suspendCancellableCoroutine { cont ->
-                    val safeDuration = durationMs.coerceIn(70L, GestureDescription.getMaxGestureDuration())
+                    val safeDuration = durationMs.coerceIn(50L, GestureDescription.getMaxGestureDuration())
                     val path = Path().apply {
                         moveTo(tapX, tapY)
                         lineTo(tapX, tapY)
@@ -325,7 +346,7 @@ class AndroidAccessibilityPlatform(
                     if (!accepted && cont.isActive) cont.resume(false)
                 }
             } finally {
-                delay(50L)
+                delay(20L)
                 onPassThroughRequested?.invoke(false)
             }
         }
@@ -371,6 +392,7 @@ class AutoTouchDriver(
     private var lastTapX: Float = Float.NaN
     private var lastTapY: Float = Float.NaN
     private var lastTapTimeMs: Long = 0L
+    private val gestureMutex = kotlinx.coroutines.sync.Mutex()
 
     /** Detects a Bet button & paired stake box underneath the dragged BET hand. */
     suspend fun detectBetTargetAt(handBounds: RectBounds): DetectedHandTarget? =
@@ -378,11 +400,19 @@ class AutoTouchDriver(
             platform.detectBetTargetAt(handBounds)
         }
 
+    /** Detects a Cash Out button underneath the dragged CASHOUT hand. */
+    suspend fun detectCashOutTargetAt(handBounds: RectBounds): DetectedCashOutTarget? =
+        withContext(Dispatchers.Default) {
+            platform.detectCashOutTargetAt(handBounds)
+        }
+
     /** Checks whether an external interactive app/browser window exists at [bounds]. */
     suspend fun hasExternalWindowAt(bounds: RectBounds): Boolean =
         withContext(Dispatchers.Default) {
             platform.hasExternalWindowAt(bounds)
         }
+
+    fun hasImeWindow(): Boolean = platform.hasImeWindow()
 
     /** Reopens a previously saved full game URL within the active betting platform package. */
     suspend fun openSavedGameUrl(url: String, packageName: String): Boolean =
@@ -408,7 +438,14 @@ class AutoTouchDriver(
         ) {
             return ClickResult(ClickOutcome.SKIPPED_DEBOUNCE, "Skipped duplicate same-coordinate tap")
         }
-        val tapped = platform.dispatchTapGesture(x, y, 75L)
+        val tapped = gestureMutex.let { m ->
+            m.lock()
+            try {
+                platform.dispatchTapGesture(x, y, 75L)
+            } finally {
+                m.unlock()
+            }
+        }
         return if (tapped) {
             recordTap(x, y, platform.currentTimeMs())
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped coordinates (${x.toInt()},${y.toInt()})")
@@ -470,7 +507,12 @@ class AutoTouchDriver(
         }
 
         if (platform.preferRealTouchGesture) {
-            val tapped = platform.dispatchTapGesture(cx, cy, 75L)
+            gestureMutex.lock()
+            val tapped = try {
+                platform.dispatchTapGesture(cx, cy, 75L)
+            } finally {
+                gestureMutex.unlock()
+            }
             if (tapped) {
                 recordTap(cx, cy, platform.currentTimeMs())
                 return ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via real touch (${cx.toInt()},${cy.toInt()})")
@@ -487,7 +529,12 @@ class AutoTouchDriver(
             return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node")
         }
 
-        val tapped = platform.dispatchTapGesture(cx, cy, 50L)
+        gestureMutex.lock()
+        val tapped = try {
+            platform.dispatchTapGesture(cx, cy, 50L)
+        } finally {
+            gestureMutex.unlock()
+        }
         return if (tapped) {
             recordTap(cx, cy, platform.currentTimeMs())
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via gesture (${cx.toInt()},${cy.toInt()})")
@@ -518,6 +565,27 @@ class AutoTouchDriver(
     }
 
     /**
+     * Executes Cash Out via a verified accessibility Cash Out control when exposed, or falls back
+     * to the calibrated CASHOUT hand screen coordinates for Canvas/WebView games.
+     */
+    suspend fun clickCalibratedCashOut(
+        target: UiTarget?,
+        fallbackBounds: RectBounds?
+    ): ClickResult {
+        if (target != null) {
+            return clickCashOutTarget(target)
+        }
+        if (fallbackBounds != null && !fallbackBounds.isEmpty) {
+            return tapCoordinates(
+                x = fallbackBounds.centerX,
+                y = fallbackBounds.centerY,
+                allowDebounceSkip = false
+            )
+        }
+        return ClickResult(ClickOutcome.FAILED, "No Cash Out button or calibrated Cash Out target")
+    }
+
+    /**
      * Section 2.3 (a–e):
      * a. Click the field so the page focuses it, wait 200ms.
      * b. Take FOCUS_INPUT. Use only if its bounds overlap the target field bounds;
@@ -542,11 +610,11 @@ class AutoTouchDriver(
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason)
             }
-            delay(200L)
+            delay(85L)
 
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(150L)
+                delay(75L)
                 focused = platform.findFocusedInput()
             }
             val freshStakeTarget = platform.scanScreenWithPanel(preferredBetPanelBounds).stakeField
@@ -554,7 +622,7 @@ class AutoTouchDriver(
                 val fallbackNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() } ?: initialTarget.nodeId
                 if (fallbackNodeId.isNotBlank()) {
                     platform.performFocus(fallbackNodeId)
-                    delay(80L)
+                    delay(45L)
                     focused = platform.findFocusedInput()
                 }
             }
@@ -583,7 +651,7 @@ class AutoTouchDriver(
                 if (attempt == 2) {
                     return FieldEntryResult(false, lastShownText, null, "wrong field focused")
                 }
-                delay(600L)
+                delay(250L)
                 continue
             }
 
@@ -598,13 +666,13 @@ class AutoTouchDriver(
                             "$fieldLabel could not be set (field shows $lastShownText)"
                         )
                     }
-                    delay(600L)
+                    delay(250L)
                     continue
                 }
             }
 
             for (poll in 1..5) {
-                delay(100L)
+                delay(55L)
                 val currentFocused = platform.findFocusedInput()
                 val textNow = currentFocused?.primaryText().orEmpty().ifBlank {
                     findNodeMatchingBounds(referenceBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
@@ -619,7 +687,7 @@ class AutoTouchDriver(
             }
 
             if (attempt == 1) {
-                delay(600L)
+                delay(250L)
             }
         }
 
@@ -637,33 +705,41 @@ class AutoTouchDriver(
         initialTarget: UiTarget,
         expectedValue: Double,
         formattedText: String,
-        preferredBetPanelBounds: RectBounds? = null
+        preferredBetPanelBounds: RectBounds? = null,
+        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null
     ): FieldEntryResult {
-        var lastShownText = initialTarget.primaryText()
+        val scanFn: suspend (RectBounds?) -> ScreenMap = scanWithPanel ?: { bounds ->
+            platform.scanScreenWithPanel(bounds)
+        }
+        val lastShownText = initialTarget.primaryText()
         for (attempt in 1..2) {
             val clickRes = clickTarget(initialTarget, allowDebounceSkip = false)
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason)
             }
-            delay(200L)
+            delay(100L)
             if (initialTarget.nodeId.isNotBlank()) {
                 platform.performSetText(initialTarget.nodeId, formattedText)
             }
-            delay(250L)
-            val fresh = platform.scanScreenWithPanel(preferredBetPanelBounds)
+            delay(130L)
+            var fresh = scanFn(preferredBetPanelBounds)
+            if (fresh.autoCashOutTarget == null && scanWithPanel != null) {
+                delay(120L)
+                fresh = scanFn(preferredBetPanelBounds)
+            }
             val currentVal = fresh.autoCashOutTarget
             if (currentVal != null && abs(currentVal - expectedValue) <= 0.05) {
                 return FieldEntryResult(true, formattedText, currentVal)
             }
         }
-        val freshScan = platform.scanScreenWithPanel(preferredBetPanelBounds)
+        val freshScan = scanFn(preferredBetPanelBounds)
         val readVal = freshScan.autoCashOutTarget
         val success = readVal != null && abs(readVal - expectedValue) <= 0.05
         return FieldEntryResult(
             success = success,
             readBackText = readVal?.toString() ?: "unreadable",
             readBackValue = readVal,
-            errorReason = if (!success) "Auto cashout target unverified (read=${readVal ?: "null"})" else null
+            errorReason = if (!success) "Auto cashout target unverified (read=${readVal ?: "null"}, source=${freshScan.autoCashOutTargetSource})" else null
         )
     }
 
@@ -694,11 +770,13 @@ class AutoTouchDriver(
         preferredBetPanelBounds: RectBounds? = null
     ): LayoutSettleResult {
         var imeDismissAttempts = 0
-        if (platform.hasImeWindow()) {
+        val imeInitiallyOpen = platform.hasImeWindow()
+        if (imeInitiallyOpen) {
             platform.performGlobalBack()
             imeDismissAttempts++
-            delay(maxOf(settleIntervalMs, 240L))
+            delay(maxOf(settleIntervalMs, 150L))
         }
+        val effectivePollDelayMs = if (imeInitiallyOpen) settleIntervalMs else minOf(settleIntervalMs, 55L)
 
         val deadline = platform.currentTimeMs() + timeoutMs
         var previousBetBounds: RectBounds? = null
@@ -723,7 +801,7 @@ class AutoTouchDriver(
                         failureReason = "Keyboard did not close before layout settle timeout"
                     )
                 }
-                delay(settleIntervalMs)
+                delay(effectivePollDelayMs)
                 continue
             }
 
@@ -761,7 +839,7 @@ class AutoTouchDriver(
                     )
                 }
             }
-            delay(settleIntervalMs)
+            delay(effectivePollDelayMs)
         }
     }
 

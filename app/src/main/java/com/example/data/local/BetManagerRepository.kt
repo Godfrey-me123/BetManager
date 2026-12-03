@@ -48,6 +48,9 @@ class BetManagerRepository(
     private val _alertVibrationFlow = MutableStateFlow(prefs.getBoolean(KEY_ALERT_VIBRATION, true))
     val alertVibrationFlow: StateFlow<Boolean> = _alertVibrationFlow.asStateFlow()
 
+    private val _gameExitAlarmFlow = MutableStateFlow(prefs.getBoolean(KEY_GAME_EXIT_ALARM, true))
+    val gameExitAlarmFlow: StateFlow<Boolean> = _gameExitAlarmFlow.asStateFlow()
+
     val configFlow: Flow<StrategyConfig> = dao.observeConfig().map { it ?: StrategyConfig() }
     val rulesFlow: Flow<List<StrategyRule>> = dao.observeRules()
     val recentRoundsFlow: Flow<List<RoundRecord>> = dao.observeRecentRounds()
@@ -225,6 +228,8 @@ class BetManagerRepository(
             .remove(KEY_CONSUMED_TRIGGERS)
             .remove(KEY_TARGET_BOUNDS)
             .remove(KEY_HAND_DROP_BOUNDS)
+            .remove(KEY_CASHOUT_TARGET_BOUNDS)
+            .remove(KEY_CASHOUT_HAND_DROP_BOUNDS)
             .remove(KEY_GAME_SESSION_SNAPSHOT)
             .commit()
     }
@@ -314,6 +319,10 @@ class BetManagerRepository(
             .remove(KEY_BET_HAND_X)
             .remove(KEY_BET_HAND_Y)
             .remove(KEY_TARGET_BOUNDS)
+            .remove(KEY_CASHOUT_HAND_X)
+            .remove(KEY_CASHOUT_HAND_Y)
+            .remove(KEY_CASHOUT_TARGET_BOUNDS)
+            .remove(KEY_CASHOUT_HAND_DROP_BOUNDS)
             .apply()
     }
 
@@ -345,6 +354,40 @@ class BetManagerRepository(
 
     fun getCalibratedHandBounds(): com.example.service.RectBounds? {
         val raw = prefs.getString(KEY_HAND_DROP_BOUNDS, null) ?: return null
+        val parts = raw.split(',').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4) return null
+        val b = com.example.service.RectBounds(parts[0], parts[1], parts[2], parts[3])
+        return if (b.isEmpty) null else b
+    }
+
+    fun getCashOutHandPosition(defaultX: Int, defaultY: Int): Pair<Int, Int> {
+        val x = prefs.getInt(KEY_CASHOUT_HAND_X, defaultX)
+        val y = prefs.getInt(KEY_CASHOUT_HAND_Y, defaultY)
+        return x to y
+    }
+
+    fun saveCashOutHandPosition(x: Int, y: Int) {
+        prefs.edit().putInt(KEY_CASHOUT_HAND_X, x).putInt(KEY_CASHOUT_HAND_Y, y).apply()
+    }
+
+    fun saveCalibratedCashOutBounds(left: Int, top: Int, right: Int, bottom: Int) {
+        prefs.edit().putString(KEY_CASHOUT_TARGET_BOUNDS, "$left,$top,$right,$bottom").apply()
+    }
+
+    fun getCalibratedCashOutBounds(): com.example.service.RectBounds? {
+        val raw = prefs.getString(KEY_CASHOUT_TARGET_BOUNDS, null) ?: return null
+        val parts = raw.split(',').mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4) return null
+        val b = com.example.service.RectBounds(parts[0], parts[1], parts[2], parts[3])
+        return if (b.isEmpty) null else b
+    }
+
+    fun saveCalibratedCashOutHandBounds(left: Int, top: Int, right: Int, bottom: Int) {
+        prefs.edit().putString(KEY_CASHOUT_HAND_DROP_BOUNDS, "$left,$top,$right,$bottom").apply()
+    }
+
+    fun getCalibratedCashOutHandBounds(): com.example.service.RectBounds? {
+        val raw = prefs.getString(KEY_CASHOUT_HAND_DROP_BOUNDS, null) ?: return null
         val parts = raw.split(',').mapNotNull { it.toIntOrNull() }
         if (parts.size != 4) return null
         val b = com.example.service.RectBounds(parts[0], parts[1], parts[2], parts[3])
@@ -393,6 +436,13 @@ class BetManagerRepository(
         _alertVibrationFlow.value = enabled
     }
 
+    fun isGameExitAlarmEnabled(): Boolean = prefs.getBoolean(KEY_GAME_EXIT_ALARM, true)
+
+    fun setGameExitAlarmEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GAME_EXIT_ALARM, enabled).apply()
+        _gameExitAlarmFlow.value = enabled
+    }
+
     private fun startOfTodayMs(): Long {
         return Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
@@ -416,12 +466,17 @@ class BetManagerRepository(
         private const val KEY_BET_HAND_Y = "bet_hand_y"
         private const val KEY_TARGET_BOUNDS = "calibrated_bet_bounds"
         private const val KEY_HAND_DROP_BOUNDS = "calibrated_hand_drop_bounds"
+        private const val KEY_CASHOUT_HAND_X = "cashout_hand_x"
+        private const val KEY_CASHOUT_HAND_Y = "cashout_hand_y"
+        private const val KEY_CASHOUT_TARGET_BOUNDS = "calibrated_cashout_bounds"
+        private const val KEY_CASHOUT_HAND_DROP_BOUNDS = "calibrated_cashout_hand_drop_bounds"
         private const val KEY_HAND_AUTO_BET = "hand_auto_bet_enabled"
         private const val KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
         private const val KEY_ALARM_HIGH_SIGNAL = "alarm_high_signal_enabled"
         private const val KEY_PRESIGNAL_NOTIFICATION = "presignal_notification_enabled"
         private const val KEY_ALERT_SOUND = "alert_sound_enabled"
         private const val KEY_ALERT_VIBRATION = "alert_vibration_enabled"
+        private const val KEY_GAME_EXIT_ALARM = "game_exit_alarm_enabled"
         private const val KEY_GAME_SESSION_SNAPSHOT = "game_session_snapshot_json"
     }
 }

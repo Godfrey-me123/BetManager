@@ -142,7 +142,11 @@ data class ScreenMap(
     val platformScreenType: PlatformScreenType = PlatformScreenType.UNKNOWN,
     val detectedGameId: String? = null,
     val visibleTexts: List<String> = emptyList(),
-    val clickableTargets: List<UiTarget> = emptyList()
+    val clickableTargets: List<UiTarget> = emptyList(),
+    /** Where the Auto Cash Out state/target came from: "ACCESSIBILITY", "OCR" or "NONE" (never from saved settings). */
+    val autoCashOutStateSource: String = "ACCESSIBILITY",
+    val autoCashOutTargetSource: String = "ACCESSIBILITY",
+    val ocrEvidence: com.example.service.ocr.OcrEvidenceSummary? = null
 ) {
     val gameWindowFound: Boolean
         get() = packageName.isNotBlank() &&

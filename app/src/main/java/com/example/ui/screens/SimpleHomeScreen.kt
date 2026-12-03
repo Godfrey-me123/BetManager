@@ -311,7 +311,11 @@ fun SimpleHomeScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "Floating BET Hand & Menu",
+                                        text = if (config.timedAutoCashOutEnabled) {
+                                            "Floating BET & CASHOUT Hands"
+                                        } else {
+                                            "Floating BET Hand"
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -323,6 +327,15 @@ fun SimpleHomeScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (config.timedAutoCashOutEnabled) {
+                                    Text(
+                                        text = engineState.cashOutTargetSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (engineState.cashOutTargetDetected) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             Switch(
                                 checked = config.showFloatingHand,
