@@ -42,7 +42,17 @@ data class PersistedBetSnapshot(
     val observedWinAmount: Double? = null,
     val latestObservedBalance: Double? = null,
     val strategyDbId: Long? = null,
-    val canonicalStrategyId: String? = null
+    val canonicalStrategyId: String? = null,
+    val isTapUncertain: Boolean = false,
+    val roundEpochId: Long = 0L,
+    val awaitingDelayedCrashRead: Boolean = false,
+    val baseStakeAtBet: Double? = null,
+    val afterLossModeAtBet: AfterLossMode? = null,
+    val addAmountAtBet: Double? = null,
+    val stopAfterLossesAtBet: Int? = null,
+    val resetAfterWinAtBet: Boolean? = null,
+    val continuousRecoveryEnabledAtBet: Boolean? = null,
+    val timedAutoCashOutEnabledAtBet: Boolean? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("roundSignature", roundSignature)
@@ -59,6 +69,16 @@ data class PersistedBetSnapshot(
         put("latestObservedBalance", latestObservedBalance ?: JSONObject.NULL)
         put("strategyDbId", strategyDbId ?: JSONObject.NULL)
         put("canonicalStrategyId", canonicalStrategyId ?: JSONObject.NULL)
+        put("isTapUncertain", isTapUncertain)
+        put("roundEpochId", roundEpochId)
+        put("awaitingDelayedCrashRead", awaitingDelayedCrashRead)
+        put("baseStakeAtBet", baseStakeAtBet ?: JSONObject.NULL)
+        put("afterLossModeAtBet", afterLossModeAtBet?.name ?: JSONObject.NULL)
+        put("addAmountAtBet", addAmountAtBet ?: JSONObject.NULL)
+        put("stopAfterLossesAtBet", stopAfterLossesAtBet ?: JSONObject.NULL)
+        put("resetAfterWinAtBet", resetAfterWinAtBet ?: JSONObject.NULL)
+        put("continuousRecoveryEnabledAtBet", continuousRecoveryEnabledAtBet ?: JSONObject.NULL)
+        put("timedAutoCashOutEnabledAtBet", timedAutoCashOutEnabledAtBet ?: JSONObject.NULL)
     }
 
     companion object {
@@ -82,7 +102,19 @@ data class PersistedBetSnapshot(
                 observedWinAmount = if (obj.isNull("observedWinAmount")) null else obj.optDouble("observedWinAmount"),
                 latestObservedBalance = if (obj.isNull("latestObservedBalance")) null else obj.optDouble("latestObservedBalance"),
                 strategyDbId = if (obj.isNull("strategyDbId")) null else obj.optLong("strategyDbId"),
-                canonicalStrategyId = obj.optString("canonicalStrategyId").takeIf { !obj.isNull("canonicalStrategyId") && it.isNotBlank() }
+                canonicalStrategyId = obj.optString("canonicalStrategyId").takeIf { !obj.isNull("canonicalStrategyId") && it.isNotBlank() },
+                isTapUncertain = obj.optBoolean("isTapUncertain", false),
+                roundEpochId = obj.optLong("roundEpochId", 0L),
+                awaitingDelayedCrashRead = obj.optBoolean("awaitingDelayedCrashRead", false),
+                baseStakeAtBet = if (obj.isNull("baseStakeAtBet")) null else obj.optDouble("baseStakeAtBet"),
+                afterLossModeAtBet = obj.optString("afterLossModeAtBet")
+                    .takeIf { !obj.isNull("afterLossModeAtBet") && it.isNotBlank() }
+                    ?.let { raw -> runCatching { AfterLossMode.valueOf(raw) }.getOrNull() },
+                addAmountAtBet = if (obj.isNull("addAmountAtBet")) null else obj.optDouble("addAmountAtBet"),
+                stopAfterLossesAtBet = if (obj.isNull("stopAfterLossesAtBet")) null else obj.optInt("stopAfterLossesAtBet"),
+                resetAfterWinAtBet = if (obj.isNull("resetAfterWinAtBet")) null else obj.optBoolean("resetAfterWinAtBet"),
+                continuousRecoveryEnabledAtBet = if (obj.isNull("continuousRecoveryEnabledAtBet")) null else obj.optBoolean("continuousRecoveryEnabledAtBet"),
+                timedAutoCashOutEnabledAtBet = if (obj.isNull("timedAutoCashOutEnabledAtBet")) null else obj.optBoolean("timedAutoCashOutEnabledAtBet")
             )
         }
     }
@@ -121,6 +153,7 @@ data class GameSessionSnapshot(
     val autoCashOutTarget: Double = 2.0,
     val activeBet: PersistedBetSnapshot? = null,
     val pendingSettlementBet: PersistedBetSnapshot? = null,
+    val pendingSettlementBets: List<PersistedBetSnapshot> = emptyList(),
     val pendingCreatedAtMs: Long = 0L,
     val recoveryState: GameRecoveryState = GameRecoveryState.IDLE,
     val recoveryStatusMessage: String = "",
@@ -164,6 +197,12 @@ data class GameSessionSnapshot(
         put("autoCashOutTarget", autoCashOutTarget)
         put("activeBet", activeBet?.toJson() ?: JSONObject.NULL)
         put("pendingSettlementBet", pendingSettlementBet?.toJson() ?: JSONObject.NULL)
+        put(
+            "pendingSettlementBets",
+            org.json.JSONArray().apply {
+                pendingSettlementBets.forEach { put(it.toJson()) }
+            }
+        )
         put("pendingCreatedAtMs", pendingCreatedAtMs)
         put("recoveryState", recoveryState.name)
         put("recoveryStatusMessage", recoveryStatusMessage)
@@ -181,7 +220,13 @@ data class GameSessionSnapshot(
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val obj = JSONObject(raw)
-                GameSessionSnapshot(
+                    val legacyPending = PersistedBetSnapshot.fromJson(obj.optJSONObject("pendingSettlementBet"))
+                    val parsedPendingList = obj.optJSONArray("pendingSettlementBets")?.let { arr ->
+                        (0 until arr.length()).mapNotNull { idx ->
+                            PersistedBetSnapshot.fromJson(arr.optJSONObject(idx))
+                        }
+                    }.orEmpty().ifEmpty { listOfNotNull(legacyPending) }
+                    GameSessionSnapshot(
                     sessionActive = obj.optBoolean("sessionActive", false),
                     intentionallyStopped = obj.optBoolean("intentionallyStopped", false),
                     wasAutomationRunning = obj.optBoolean("wasAutomationRunning", false),
@@ -213,7 +258,8 @@ data class GameSessionSnapshot(
                     autoCashOutEnabled = obj.optBoolean("autoCashOutEnabled", false),
                     autoCashOutTarget = obj.optDouble("autoCashOutTarget", 2.0),
                     activeBet = PersistedBetSnapshot.fromJson(obj.optJSONObject("activeBet")),
-                    pendingSettlementBet = PersistedBetSnapshot.fromJson(obj.optJSONObject("pendingSettlementBet")),
+                    pendingSettlementBet = legacyPending ?: parsedPendingList.firstOrNull(),
+                    pendingSettlementBets = parsedPendingList,
                     pendingCreatedAtMs = obj.optLong("pendingCreatedAtMs", 0L),
                     recoveryState = runCatching {
                         GameRecoveryState.valueOf(obj.optString("recoveryState", GameRecoveryState.IDLE.name))

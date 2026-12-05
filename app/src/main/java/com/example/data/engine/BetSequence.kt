@@ -95,7 +95,7 @@ class BetSequence(
         fun buildCalibratedBetTarget(currentScan: com.example.service.ScreenMap): com.example.service.UiTarget? {
             if (preferredBetBounds == null || preferredBetBounds.isEmpty) return null
             if (!currentScan.gameWindowFound || currentScan.phase != GamePhase.BETTING_OPEN) return null
-            if (currentScan.cancelButton != null || currentScan.stakeField == null) return null
+            if (currentScan.cancelButton != null || currentScan.cashOutButton != null || currentScan.stakeField == null) return null
             return com.example.service.UiTarget(
                 nodeId = "",
                 viewId = "calibrated_bet_target",

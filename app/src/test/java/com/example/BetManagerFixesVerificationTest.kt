@@ -967,6 +967,8 @@ class BetManagerFixesVerificationTest {
 
         var currentPhase = GamePhase.IN_FLIGHT
         var currentRibbon = listOf(3.10, 4.20)
+        var currentWinBanner: Double? = null
+        var currentCashOutMult: Double? = null
         var betAccepted = false
         val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
             ScreenMap(
@@ -974,6 +976,8 @@ class BetManagerFixesVerificationTest {
                 packageName = "com.android.chrome",
                 phase = currentPhase,
                 ribbonMultipliers = currentRibbon,
+                winBannerAmount = currentWinBanner,
+                cashedOutMultiplier = currentCashOutMult,
                 autoCashOutState = SwitchState.UNREADABLE,
                 autoCashOutTarget = null,
                 stakeField = stakeTarget,
@@ -1016,10 +1020,16 @@ class BetManagerFixesVerificationTest {
             runCurrent()
             awaitRunningAndBaseline(engine, testScheduler)
 
-            suspend fun openRound(ribbon: List<Double>) {
+            suspend fun openRound(
+                ribbon: List<Double>,
+                winBanner: Double? = null,
+                cashMult: Double? = null
+            ) {
                 betAccepted = false
                 currentPhase = GamePhase.BETTING_OPEN
                 currentRibbon = ribbon
+                currentWinBanner = winBanner
+                currentCashOutMult = cashMult
                 testScheduler.advanceTimeBy(4000L)
                 engine.handleScreenEvent(platform.scanScreen())
                 testScheduler.advanceUntilIdle()
@@ -1038,8 +1048,8 @@ class BetManagerFixesVerificationTest {
             assertEquals(listOf("100.00"), platform.setTextHistory)
             assertEquals(1, betTapCount())
 
-            // 3. Wins at 2.80x (> 2.00x) with UNREADABLE switch -> settles WIN, keeps 100.00, does NOT bet on passive Purple
-            openRound(listOf(2.80, 1.35, 5.40))
+            // 3. Wins at 2.80x (> 2.00x) with UNREADABLE switch + verified cashout banner -> settles WIN, keeps 100.00, does NOT bet on passive Purple
+            openRound(listOf(2.80, 1.35, 5.40), winBanner = 200.0, cashMult = 2.00)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(100.0, engine.state.value.currentStake, 0.01)
             assertEquals(listOf("100.00"), platform.setTextHistory)
@@ -1056,8 +1066,8 @@ class BetManagerFixesVerificationTest {
             assertEquals(3, betTapCount())
             assertEquals(listOf("100.00", "200.00"), platform.setTextHistory)
 
-            // 6. Crashes at 2.60x (> 2.00x) -> settles WIN, resets to 100.00, resumes monitoring without betting
-            openRound(listOf(2.60, 1.22, 1.40))
+            // 6. Crashes at 2.60x (> 2.00x) with verified cashout banner -> settles WIN, resets to 100.00, resumes monitoring without betting
+            openRound(listOf(2.60, 1.22, 1.40), winBanner = 400.0, cashMult = 2.00)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(100.0, engine.state.value.currentStake, 0.01)
             assertEquals(3, betTapCount())
@@ -1214,5 +1224,202 @@ class BetManagerFixesVerificationTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `stage out followed directly by BETTING_OPEN without ribbon change advances epoch and allows next bet`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "100.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.BETTING_OPEN
+        var betAccepted = false
+        var stageOutOnTap = true
+        val staticRibbon = listOf(1.50, 2.20)
+        val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                balance = 5000.0,
+                ribbonMultipliers = staticRibbon,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0,
+                stakeField = stakeTarget,
+                betButton = if (currentPhase == GamePhase.BETTING_OPEN && !betAccepted) betTarget else null,
+                cancelButton = if (betAccepted) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapDispatched = { _, _ ->
+                if (stageOutOnTap) {
+                    currentPhase = GamePhase.IN_FLIGHT
+                } else {
+                    betAccepted = true
+                }
+            }
+        }
+        val (db, repo, engine) = createEnv(context, testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 100.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 5,
+                    bettingMode = BettingMode.BET_EVERY_ROUND
+                ).normalized()
+            )
+            repo.saveSessionProgression(200.0, 1, 100.0)
+
+            engine.start()
+            runCurrent()
+            awaitRunningAndBaseline(engine, testScheduler)
+
+            assertEquals("First round should attempt 1 Bet tap before stage-out", 1, platform.tapCoordinates.size)
+
+            // Transition directly back to BETTING_OPEN WITHOUT any ribbon change or intermediate CRASHED scan
+            stageOutOnTap = false
+            currentPhase = GamePhase.BETTING_OPEN
+            testScheduler.advanceTimeBy(500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+
+            assertEquals(
+                "New BETTING_OPEN after stage-out must advance round epoch and place next recovery bet without ribbon change",
+                2,
+                platform.tapCoordinates.size
+            )
+            assertEquals(200.0, engine.state.value.currentStake, 0.01)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `TAP_UNCERTAIN preserves isTapUncertain across sudden exit restart and never falsely wins`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        context.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+        val db = Room.inMemoryDatabaseBuilder(context, BetManagerDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(Runnable::run)
+            .setTransactionExecutor(Runnable::run)
+            .build()
+        val repo = BetManagerRepository(context, db.betManagerDao())
+        repo.ensureInitialized()
+        repo.saveConfig(
+            StrategyConfig(
+                baseStake = 100.0,
+                cashOutTarget = 2.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            ).normalized()
+        )
+        repo.saveSessionProgression(200.0, 1, 100.0)
+
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "200.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        var currentPhase = GamePhase.BETTING_OPEN
+        var currentRibbon = listOf(1.50, 2.20)
+        val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                balance = 5000.0,
+                ribbonMultipliers = currentRibbon,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0,
+                stakeField = stakeTarget,
+                betButton = if (currentPhase == GamePhase.BETTING_OPEN) betTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapDispatched = { _, _ -> currentPhase = GamePhase.IN_FLIGHT }
+        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engine1 = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher), elapsedRealtimeProvider = { testScheduler.currentTime })
+        engine1.attachExitAlarmContext(context)
+        engine1.attachAccessibility(AutoTouchDriver(platform), ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }))
+
+        try {
+            engine1.start()
+            runCurrent()
+            awaitRunningAndBaseline(engine1, testScheduler)
+
+            val savedBeforeCrash = repo.getGameSessionSnapshot()
+            assertTrue(
+                "Persisted pending bet must retain isTapUncertain = true",
+                savedBeforeCrash?.pendingSettlementBet?.isTapUncertain == true
+            )
+
+            // Simulate sudden process restart with new AutomationEngine reading the same DB/Prefs
+            val engine2 = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher), elapsedRealtimeProvider = { testScheduler.currentTime })
+            engine2.attachExitAlarmContext(context)
+            engine2.attachAccessibility(AutoTouchDriver(platform), ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }))
+            engine2.start()
+            runCurrent()
+            awaitRunningAndBaseline(engine2, testScheduler)
+
+            // Crash arrives at 4.50x (> 2.00x target) without balance gain or cashout banner -> MUST NOT falsely settle as WIN!
+            currentPhase = GamePhase.CRASHED
+            currentRibbon = listOf(4.50, 1.50, 2.20)
+            testScheduler.advanceTimeBy(1500L)
+            engine2.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+
+            assertEquals("Recovery stake must NOT reset on unverified TAP_UNCERTAIN after restart", 200.0, engine2.state.value.currentStake, 0.01)
+            assertEquals("Loss streak must remain 1", 1, engine2.state.value.consecutiveLosses)
+            assertFalse("No round should falsely be marked won=true", repo.getRecentRounds().any { it.won == true })
+
+            engine2.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `BetSequence calibrated bet target refuses when cashOutButton is present`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "20.00", isEditable = true, isClickable = true)
+        val cashOutTarget = UiTarget("cash_btn", RectBounds(500, 980, 960, 1120), text = "Cash Out", isClickable = true)
+        val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = GamePhase.BETTING_OPEN,
+                balance = 5000.0,
+                stakeField = stakeTarget,
+                betButton = null,
+                cashOutButton = cashOutTarget
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = BetSequence(
+            driver = AutoTouchDriver(platform),
+            scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }),
+            timeProvider = { testScheduler.currentTime }
+        )
+        val res = seq.execute(
+            config = StrategyConfig(baseStake = 20.0).normalized(),
+            stake = 20.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = StrategyDecision(true, "Test", "ok"),
+            preferredBetBounds = RectBounds(500, 980, 960, 1120)
+        )
+        assertFalse(res.tapDispatched)
+        assertFalse(res.confirmed)
+        assertEquals(0, platform.tapCoordinates.size)
     }
 }
