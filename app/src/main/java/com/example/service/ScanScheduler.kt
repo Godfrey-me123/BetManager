@@ -47,6 +47,8 @@ class ScanScheduler(
     var totalScansExecuted: Int = 0
         private set
 
+    fun currentTimeMs(): Long = timeProvider()
+
     fun startHeartbeat(
         scope: CoroutineScope,
         intervalMs: Long = heartbeatIntervalMs,

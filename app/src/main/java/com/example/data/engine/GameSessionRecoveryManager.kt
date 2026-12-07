@@ -154,7 +154,11 @@ class GameSessionRecoveryManager {
             return RecoveryEvaluation(
                 updatedSnapshot = preserved,
                 recoveryState = resetState,
-                statusMessage = null,
+                statusMessage = if (resetState == GameRecoveryState.RECOVERY_FAILED) {
+                    "Recovery unsuccessful — user action required"
+                } else {
+                    "Paused outside ${saved.siteName.ifBlank { saved.gameTitle }}"
+                },
                 blockAutoBet = true,
                 pauseCrashTracking = true,
                 suppressStaleBetClear = true

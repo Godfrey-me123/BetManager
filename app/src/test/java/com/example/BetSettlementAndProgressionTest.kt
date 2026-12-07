@@ -439,7 +439,7 @@ class BetSettlementAndProgressionTest {
     }
 
     @Test
-    fun `unreadable balance on confirmed loss advances recovery once and unreadable balance above target stays pending`() = runTest {
+    fun `unreadable balance stays pending and never assumes loss or advances progression`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "20.00", isEditable = true, isClickable = true)
         val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
@@ -485,7 +485,7 @@ class BetSettlementAndProgressionTest {
             runCurrent()
             testScheduler.advanceUntilIdle()
 
-            // Round 1: confirmed bet, crashes at 1.35x (< 2.00x) with unreadable balance -> MUST advance 50 -> 100 (NEVER reset)
+            // Round 1: confirmed bet, crashes at 1.35x (< 2.00x) with unreadable balance -> MUST stay PENDING (won = null), stake MUST NOT advance (remain 50.0)
             currentPhase = GamePhase.BETTING_OPEN
             testScheduler.advanceTimeBy(1500L)
             engine.handleScreenEvent(platform.scanScreen())
@@ -498,26 +498,9 @@ class BetSettlementAndProgressionTest {
             engine.handleScreenEvent(platform.scanScreen())
             testScheduler.advanceUntilIdle()
 
-            assertEquals(100.0, engine.state.value.currentStake, 0.01)
-            assertEquals(1, engine.state.value.consecutiveLosses)
-            assertEquals(1, repo.getRecentRounds().count { it.won == false })
-
-            // Round 2: confirmed bet 100.00, crashes at 2.90x (> 2.00x) with unreadable balance and UNREADABLE switch -> stays PENDING (no reset!)
-            currentPhase = GamePhase.BETTING_OPEN
-            testScheduler.advanceTimeBy(1500L)
-            engine.handleScreenEvent(platform.scanScreen())
-            testScheduler.advanceUntilIdle()
-
-            betAccepted = false
-            currentPhase = GamePhase.CRASHED
-            currentRibbon = listOf(2.90, 1.35, 2.40)
-            testScheduler.advanceTimeBy(1500L)
-            engine.handleScreenEvent(platform.scanScreen())
-            testScheduler.advanceUntilIdle()
-
-            assertEquals(100.0, engine.state.value.currentStake, 0.01)
-            assertEquals(1, engine.state.value.consecutiveLosses)
-            assertEquals(0, repo.getRecentRounds().count { it.won == true })
+            assertEquals(50.0, engine.state.value.currentStake, 0.01)
+            assertEquals(0, engine.state.value.consecutiveLosses)
+            assertEquals(0, repo.getRecentRounds().count { it.won == false })
 
             engine.stopForExit()
             runCurrent()
@@ -666,7 +649,7 @@ class BetSettlementAndProgressionTest {
                 timestampMs = testScheduler.currentTime,
                 packageName = "com.android.chrome",
                 phase = currentPhase,
-                balance = 5000.0,
+                balance = if (currentPhase == GamePhase.IN_FLIGHT || currentPhase == GamePhase.CRASHED) 4950.0 else 5000.0,
                 ribbonMultipliers = currentRibbon,
                 autoCashOutState = SwitchState.OFF,
                 stakeField = stakeTarget,
@@ -745,7 +728,7 @@ class BetSettlementAndProgressionTest {
                 timestampMs = testScheduler.currentTime,
                 packageName = "com.android.chrome",
                 phase = currentPhase,
-                balance = 5000.0,
+                balance = if (currentPhase == GamePhase.IN_FLIGHT || currentPhase == GamePhase.CRASHED) 4950.0 else 5000.0,
                 ribbonMultipliers = currentRibbon,
                 autoCashOutState = currentAutoState,
                 autoCashOutTarget = currentAutoTarget,
@@ -813,6 +796,86 @@ class BetSettlementAndProgressionTest {
             assertEquals(1, engine.state.value.consecutiveLosses)
             val lossRecord = repo.getRecentRounds().first { it.won == false }
             assertEquals("Recorded round target must keep bet's original 2.0x target", 2.0, lossRecord.targetMultiplier ?: 0.0, 0.01)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `auto cash out off without confirmed balance deduction stays pending and does not advance stake`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "20.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.IN_FLIGHT
+        var currentRibbon = listOf(2.50, 3.00)
+        var currentBalance: Double? = 5000.0 // Balance unchanged (no deduction)
+        var betAccepted = false
+        val platform = ScriptedSettlementPlatform({ testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                balance = currentBalance,
+                ribbonMultipliers = currentRibbon,
+                autoCashOutState = SwitchState.OFF,
+                autoCashOutTarget = null,
+                stakeField = stakeTarget,
+                betButton = if (betAccepted || currentPhase != GamePhase.BETTING_OPEN) null else betTarget,
+                cancelButton = if (betAccepted) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapDispatched = { x, _ ->
+                if (x >= 450f && currentPhase == GamePhase.BETTING_OPEN) {
+                    betAccepted = true
+                }
+            }
+        }
+        val (db, repo, engine) = createEnv(context, testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 50.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 4,
+                    bettingMode = BettingMode.BET_EVERY_ROUND
+                ).normalized()
+            )
+            engine.start()
+            runCurrent()
+            testScheduler.advanceUntilIdle()
+
+            // Open round -> places confirmed bet 50.00
+            currentPhase = GamePhase.BETTING_OPEN
+            testScheduler.advanceTimeBy(1500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertTrue(engine.hasActiveBetLock())
+
+            // Flight at 2.50x, crashes at 1.40x, but balance remains 5000.0 (no confirmed balance deduction)
+            currentPhase = GamePhase.IN_FLIGHT
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+
+            betAccepted = false
+            currentPhase = GamePhase.CRASHED
+            currentRibbon = listOf(1.40, 2.50, 3.00)
+            testScheduler.advanceTimeBy(1500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+
+            // Without confirmed balance deduction, settlement must remain PENDING (won = null), stake MUST NOT advance (remain 50.0)
+            assertEquals(50.0, engine.state.value.currentStake, 0.01)
+            assertEquals(0, engine.state.value.consecutiveLosses)
+            val recentRounds = repo.getRecentRounds()
+            assertTrue("Unconfirmed loss without balance deduction must not be recorded as a loss", recentRounds.all { it.won != false })
 
             engine.stopForExit()
             runCurrent()

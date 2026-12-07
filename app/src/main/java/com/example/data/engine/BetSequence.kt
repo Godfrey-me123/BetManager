@@ -47,7 +47,8 @@ class BetSequence(
         todayProfit: Double,
         decision: StrategyDecision,
         isManualTrigger: Boolean = false,
-        preferredBetBounds: RectBounds? = null
+        preferredBetBounds: RectBounds? = null,
+        onTapDispatched: (() -> Unit)? = null
     ): BetAttemptResult {
         val startMs = timeProvider()
         fun budgetExpired(): Boolean = (timeProvider() - startMs) >= BUDGET_MS
@@ -243,20 +244,27 @@ class BetSequence(
         val freshBetButton: com.example.service.UiTarget
         val usingHandIndex: Int
 
-        if (stakeAlreadyMatches && !latestScanForIme.hasImeWindow && !driver.hasImeWindow()) {
+        val latestFastField = latestScanForIme.stakeField
+        val latestFastVal = latestFastField?.let { AccessibilityController.parseNumericValue(it.primaryText()) }
+        val latestStakeStillMatches = latestFastVal != null && abs(latestFastVal - stake) <= config.stakeTolerance
+
+        if (stakeAlreadyMatches && latestStakeStillMatches && !latestScanForIme.hasImeWindow && !driver.hasImeWindow()) {
             if (latestScanForIme.phase != GamePhase.BETTING_OPEN) {
-                return abort(stake, "Phase closed before Bet tap (${latestScanForIme.phase.name})", LogCategory.SKIP, initialStakeField.primaryText())
+                return abort(stake, "Phase closed before Bet tap (${latestScanForIme.phase.name})", LogCategory.SKIP, latestFastField?.primaryText().orEmpty())
+            }
+            val fastBtn = latestScanForIme.betButton
+                ?: buildCalibratedBetTarget(latestScanForIme)
+                ?: initialBetButton
+            if (!fastBtn.isEnabled || !fastBtn.isVisible) {
+                return abort(stake, "Bet button disabled or hidden before tap", LogCategory.SKIP, latestFastField?.primaryText().orEmpty())
             }
             onLog(
                 LogCategory.STAKE,
                 "Stake already $formattedStake",
-                "Field shows '${initialStakeField.primaryText()}' — skipping stake edit"
+                "Field shows '${latestFastField?.primaryText()}' — skipping stake edit"
             )
-            freshStakeReadBack = latestScanForIme.stakeField?.primaryText()?.ifBlank { initialStakeField.primaryText() }
-                ?: initialStakeField.primaryText()
-            freshBetButton = latestScanForIme.betButton
-                ?: buildCalibratedBetTarget(latestScanForIme)
-                ?: initialBetButton
+            freshStakeReadBack = latestFastField?.primaryText().orEmpty()
+            freshBetButton = fastBtn
             usingHandIndex = latestScanForIme.usingHandIndex
         } else {
             val stakeReadText: String
@@ -346,6 +354,16 @@ class BetSequence(
             usingHandIndex = settledScan.usingHandIndex
         }
 
+        val finalReadBackVal = AccessibilityController.parseNumericValue(freshStakeReadBack)
+        if (finalReadBackVal == null || abs(finalReadBackVal - stake) > config.stakeTolerance) {
+            return abort(
+                stake,
+                "Stake mismatch before tap: wanted $formattedStake, field shows '$freshStakeReadBack'",
+                LogCategory.ERROR,
+                freshStakeReadBack
+            )
+        }
+
         // 6. Tap the Bet button (never tap a Cancel/CashOut label; enable same-coordinate Bet debounce)
         val freshBtnLower = freshBetButton.primaryText().trim().lowercase()
         if (freshBtnLower.contains("cancel") || freshBtnLower.contains("cash")) {
@@ -373,6 +391,7 @@ class BetSequence(
                 tapDispatched = false
             )
         }
+        onTapDispatched?.invoke()
 
         onLog(
             LogCategory.BET,

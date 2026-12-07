@@ -594,31 +594,41 @@ class ContinuousRecoveryVerificationTest {
             assertEquals(listOf("1000.00"), platform.setTextHistory)
             assertFalse("Before loss settlement, continuous recovery is not active yet", engine.state.value.isContinuousRecoveryActive)
 
-            // 3. Confirmed LOSS at 1.20x (Blue) -> activates Pink continuous recovery & IMMEDIATELY bets 2000 on this open round!
+            // 3. Confirmed LOSS at 1.20x (Blue) -> activates Pink continuous recovery & doubles stake to 2000,
+            // MUST wait for qualifying Pink signal before placing next bet (no forced bet on Blue).
             pushRibbon(listOf(1.20, 12.50, 1.70))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(ContinuousRecoveryStrategyId.PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
+            assertEquals("Must not force a bet without a qualifying Pink signal", listOf("1000.00"), platform.setTextHistory)
+
+            // 4. Fresh Pink signal 13.40x arrives -> places 2000 recovery bet
+            pushRibbon(listOf(13.40, 1.20, 12.50))
+            assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
 
-            // 4. Confirmed LOSS at 1.60x (Blue) -> continues immediately at 4000 without Pink signal
-            pushRibbon(listOf(1.60, 1.20, 12.50))
+            // 5. Confirmed LOSS at 1.60x (Blue) -> doubles to 4000 and holds without betting on Blue
+            pushRibbon(listOf(1.60, 13.40, 1.20))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(4000.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
+            assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
+
+            // 6. Fresh Pink signal 11.50x arrives -> places 4000 recovery bet
+            pushRibbon(listOf(11.50, 1.60, 13.40))
             assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
 
-            // 5. Confirmed WIN at 2.50x (Purple) -> resets to 1000, clears continuous recovery, does NOT bet on Purple!
-            pushRibbon(listOf(2.50, 1.60, 1.20))
+            // 7. Confirmed WIN at 2.50x (Purple) -> resets to 1000, clears continuous recovery, does NOT bet on Purple!
+            pushRibbon(listOf(2.50, 11.50, 1.60))
             assertFalse("WIN must end continuous recovery", engine.state.value.isContinuousRecoveryActive)
             assertNull(engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
 
-            // 6. Subsequent Blue crash 1.30x -> signal-based again, so no bet until next Pink signal
-            pushRibbon(listOf(1.30, 2.50, 1.60))
+            // 8. Subsequent Blue crash 1.30x -> signal-based again, so no bet until next Pink signal
+            pushRibbon(listOf(1.30, 2.50, 11.50))
             assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
 
             engine.stopForExit()
@@ -676,15 +686,19 @@ class ContinuousRecoveryVerificationTest {
             pushRibbon(listOf(11.20, 1.50, 2.10))
             assertEquals(listOf("1000.00"), platform.setTextHistory)
 
-            // Loss at 1.15x -> ADD progression -> 1500 under bet_after_above_10x continuous recovery
+            // Loss at 1.15x -> ADD progression -> 1500 under bet_after_above_10x continuous recovery, waiting for fresh signal
             pushRibbon(listOf(1.15, 11.20, 1.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1500.0, engine.state.value.currentStake, 0.01)
+            assertEquals(listOf("1000.00"), platform.setTextHistory)
+
+            // Fresh Above 10x signal (12.60x) -> places 1500 recovery bet
+            pushRibbon(listOf(12.60, 1.15, 11.20))
             assertEquals(listOf("1000.00", "1500.00"), platform.setTextHistory)
 
             // Win at 2.40x -> resets to 1000 and clears continuous recovery
-            pushRibbon(listOf(2.40, 1.15, 11.20))
+            pushRibbon(listOf(2.40, 12.60, 1.15))
             assertFalse(engine.state.value.isContinuousRecoveryActive)
             assertNull(engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
@@ -846,13 +860,17 @@ class ContinuousRecoveryVerificationTest {
             pushRibbon(listOf(13.00, 1.20, 12.00))
             assertTrue(engine.hasActiveBetLock())
 
-            // Loss #1 (1.10x) -> activates continuous recovery & bets 2000
+            // Loss #1 (1.10x) -> activates continuous recovery & holds 2000 waiting for fresh Pink signal
             pushRibbon(listOf(1.10, 13.00, 1.20))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
 
+            // Fresh Pink signal (14.20x) -> places 2000 recovery bet
+            pushRibbon(listOf(14.20, 1.10, 13.00))
+            assertTrue(engine.hasActiveBetLock())
+
             // Loss #2 (1.30x) -> reaches stopAfterLosses=2 -> stops engine and clears continuous recovery
-            pushRibbon(listOf(1.30, 1.10, 13.00))
+            pushRibbon(listOf(1.30, 14.20, 1.10))
             assertFalse(engine.state.value.isRunning)
             assertFalse(engine.state.value.isContinuousRecoveryActive)
             assertNull(engine.state.value.continuousRecoveryStrategyId)
@@ -862,7 +880,7 @@ class ContinuousRecoveryVerificationTest {
             engine.start()
             runCurrent()
             awaitEngineReady(engine, 1000.0, testScheduler)
-            pushRibbon(listOf(14.00, 1.30, 1.10))
+            pushRibbon(listOf(14.00, 1.30, 14.20))
             pushRibbon(listOf(1.15, 14.00, 1.30))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
 

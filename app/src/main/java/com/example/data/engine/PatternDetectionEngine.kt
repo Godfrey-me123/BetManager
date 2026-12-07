@@ -432,7 +432,8 @@ class PatternDetectionEngine {
         crashRecords: List<CrashRecord>,
         lowThreshold: Double = 2.00,
         bigThreshold: Double = 10.00,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        activeGameId: String? = null
     ): CrashPatternEvaluationBatch {
         if (strategies.isEmpty() || crashRecords.isEmpty()) {
             return CrashPatternEvaluationBatch(updatedStrategies = strategies, events = emptyList(), newOccurrences = emptyList())
@@ -451,10 +452,10 @@ class PatternDetectionEngine {
             }
 
             val gameScoped = if (strategy.targetGameId == "ALL") {
-                val activePartitionGameId = chronological.last().gameId
-                chronological.filter { it.gameId == activePartitionGameId }
+                val activePartitionGameId = activeGameId?.takeIf { it.isNotBlank() } ?: chronological.last().gameId
+                chronological.filter { it.gameId.equals(activePartitionGameId, ignoreCase = true) }
             } else {
-                chronological.filter { it.gameId == strategy.targetGameId }
+                chronological.filter { it.gameId.equals(strategy.targetGameId, ignoreCase = true) }
             }
             if (gameScoped.isEmpty()) {
                 updatedStrategies.add(strategy)
@@ -463,6 +464,9 @@ class PatternDetectionEngine {
 
             val latest = gameScoped.last()
             val needsTimeReeval = (strategy.waitingPeriodSeconds > 0 && !strategy.currentlyReached) ||
+                (strategy.strategyMode == com.example.data.model.StrategyMode.STRATEGY_B_BIG_INTERVALS &&
+                    strategy.postBigWaitMinutes > 0 &&
+                    !strategy.currentlyReached) ||
                 (strategy.currentlyReached &&
                     strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
                     strategy.repeatCooldownMinutes > 0 &&
@@ -989,7 +993,8 @@ class PatternDetectionEngine {
         strategies: List<CustomPatternStrategy>,
         crashRecords: List<CrashRecord>,
         bigThreshold: Double = 10.00,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        activeGameId: String? = null
     ): CrashPatternEvaluationBatch {
         val timeStrategies = strategies.filter {
             it.isEnabled && (
@@ -1023,47 +1028,66 @@ class PatternDetectionEngine {
         val occs = mutableListOf<com.example.data.model.PatternOccurrenceRecord>()
 
         for (strategy in timeStrategies) {
-            var nextStrat = strategy
-            val scoped = if (strategy.targetGameId == "ALL") crashRecords else crashRecords.filter { it.gameId == strategy.targetGameId }
-            val bigTh = if (strategy.bigMultiplierThreshold > 1.0) strategy.bigMultiplierThreshold else bigThreshold
-            val bigs = scoped.filter { it.multiplier >= bigTh }.sortedBy { it.crashTimestamp }
+            if (!activeGameId.isNullOrBlank() &&
+                !strategy.targetGameId.equals("ALL", ignoreCase = true) &&
+                !strategy.targetGameId.equals(activeGameId, ignoreCase = true)
+            ) {
+                continue
+            }
 
-            if (strategy.postBigWaitMinutes > 0 && bigs.isNotEmpty()) {
-                val lastBig = bigs.last()
-                val elapsed = (nowMs - lastBig.crashTimestamp).coerceAtLeast(0L)
-                if (elapsed >= strategy.postBigWaitMinutes * 60_000L) {
-                    val occKey = "timeWait_${strategy.id}_${lastBig.gameId}_${lastBig.dedupKey}_${strategy.postBigWaitMinutes}m"
-                    if (strategy.lastTriggeredOccurrenceKey != occKey) {
-                        val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(nowMs)
-                        val summary = "${strategy.postBigWaitMinutes}m wait complete after ${formatMultiplier(lastBig.multiplier)} in ${lastBig.gameName}"
-                        occs.add(
-                            com.example.data.model.PatternOccurrenceRecord(
-                                occurrenceKey = occKey,
-                                strategyId = strategy.id,
-                                strategyName = strategy.name,
-                                gameId = lastBig.gameId,
-                                gameName = lastBig.gameName,
-                                patternType = "TIME_INTERVAL_WAIT",
-                                triggerTimestampMs = nowMs,
-                                hourStartTimestamp = hourStart,
-                                detailsSummary = summary,
-                                firstMatchedTimestampMs = lastBig.crashTimestamp,
-                                intervalSincePrevMs = elapsed
+            var nextStrat = strategy
+            val gamePartitions = if (strategy.targetGameId == "ALL") {
+                if (!activeGameId.isNullOrBlank()) {
+                    mapOf(activeGameId to crashRecords.filter { it.gameId.equals(activeGameId, ignoreCase = true) })
+                } else {
+                    crashRecords.groupBy { it.gameId }
+                }
+            } else {
+                mapOf(strategy.targetGameId to crashRecords.filter { it.gameId.equals(strategy.targetGameId, ignoreCase = true) })
+            }
+
+            for ((_, scoped) in gamePartitions) {
+                if (scoped.isEmpty()) continue
+                val bigTh = if (strategy.bigMultiplierThreshold > 1.0) strategy.bigMultiplierThreshold else bigThreshold
+                val bigs = scoped.filter { it.multiplier >= bigTh }.sortedBy { it.crashTimestamp }
+
+                if (strategy.postBigWaitMinutes > 0 && bigs.isNotEmpty()) {
+                    val lastBig = bigs.last()
+                    val elapsed = (nowMs - lastBig.crashTimestamp).coerceAtLeast(0L)
+                    if (elapsed >= strategy.postBigWaitMinutes * 60_000L) {
+                        val occKey = "timeWait_${strategy.id}_${lastBig.gameId}_${lastBig.dedupKey}_${strategy.postBigWaitMinutes}m"
+                        if (strategy.lastTriggeredOccurrenceKey != occKey && nextStrat.lastTriggeredOccurrenceKey != occKey) {
+                            val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(nowMs)
+                            val summary = "${strategy.postBigWaitMinutes}m wait complete after ${formatMultiplier(lastBig.multiplier)} in ${lastBig.gameName}"
+                            occs.add(
+                                com.example.data.model.PatternOccurrenceRecord(
+                                    occurrenceKey = occKey,
+                                    strategyId = strategy.id,
+                                    strategyName = strategy.name,
+                                    gameId = lastBig.gameId,
+                                    gameName = lastBig.gameName,
+                                    patternType = "TIME_INTERVAL_WAIT",
+                                    triggerTimestampMs = nowMs,
+                                    hourStartTimestamp = hourStart,
+                                    detailsSummary = summary,
+                                    firstMatchedTimestampMs = lastBig.crashTimestamp,
+                                    intervalSincePrevMs = elapsed
+                                )
                             )
-                        )
-                        events.add(
-                            PatternAlertEvent(
-                                strategy = nextStrat,
-                                notificationType = StrategyNotificationType.STRATEGY_REACHED,
-                                title = "Time Alert: ${strategy.name}",
-                                message = summary,
-                                triggeringRecordKey = lastBig.dedupKey,
-                                triggeringMultiplier = lastBig.multiplier,
-                                occurrenceKey = occKey,
-                                timestampMs = nowMs
+                            events.add(
+                                PatternAlertEvent(
+                                    strategy = nextStrat,
+                                    notificationType = StrategyNotificationType.STRATEGY_REACHED,
+                                    title = "Time Alert: ${strategy.name}",
+                                    message = summary,
+                                    triggeringRecordKey = lastBig.dedupKey,
+                                    triggeringMultiplier = lastBig.multiplier,
+                                    occurrenceKey = occKey,
+                                    timestampMs = nowMs
+                                )
                             )
-                        )
-                        nextStrat = nextStrat.copy(lastTriggeredOccurrenceKey = occKey, lastNotifiedAtMs = nowMs, currentlyReached = true)
+                            nextStrat = nextStrat.copy(lastTriggeredOccurrenceKey = occKey, lastNotifiedAtMs = nowMs, currentlyReached = true)
+                        }
                     }
                 }
             }
@@ -1072,10 +1096,14 @@ class PatternDetectionEngine {
                 .map { (h, m) -> String.format(Locale.US, "%02d:%02d", h, m) }
             if (scheduledTimes.contains(currentHm)) {
                 val occKey = "specTime_${strategy.id}_$dayKey"
-                if (strategy.lastTriggeredOccurrenceKey != occKey) {
+                if (strategy.lastTriggeredOccurrenceKey != occKey && nextStrat.lastTriggeredOccurrenceKey != occKey) {
                     val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(nowMs)
-                    val gId = strategy.targetGameId.takeIf { it != "ALL" } ?: scoped.lastOrNull()?.gameId ?: "unknown"
-                    val gName = scoped.lastOrNull()?.gameName ?: "All Games"
+                    val gId = strategy.targetGameId.takeIf { it != "ALL" }
+                        ?: activeGameId?.takeIf { it.isNotBlank() }
+                        ?: crashRecords.lastOrNull()?.gameId
+                        ?: "unknown"
+                    val gName = crashRecords.lastOrNull { it.gameId.equals(gId, ignoreCase = true) }?.gameName
+                        ?: if (strategy.targetGameId == "ALL" && activeGameId.isNullOrBlank()) "All Games" else gId
                     occs.add(
                         com.example.data.model.PatternOccurrenceRecord(
                             occurrenceKey = occKey,
@@ -1130,7 +1158,8 @@ class PatternDetectionEngine {
     fun computeCustomStrategiesProgress(
         strategies: List<CustomPatternStrategy>,
         crashRecords: List<CrashRecord>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        activeGameId: String? = null
     ): PatternProgress {
         val enabled = strategies.filter { it.isEnabled }
         if (enabled.isEmpty()) {
@@ -1152,16 +1181,26 @@ class PatternDetectionEngine {
         var bestProgress: PatternProgress? = null
 
         for (strategy in enabled) {
+            if (!activeGameId.isNullOrBlank() &&
+                !strategy.targetGameId.equals("ALL", ignoreCase = true) &&
+                !strategy.targetGameId.equals(activeGameId, ignoreCase = true)
+            ) {
+                continue
+            }
+            val resolvedAllGameId = activeGameId?.takeIf { it.isNotBlank() } ?: chronological.lastOrNull()?.gameId
             val scoped = if (chronological.isEmpty()) {
                 emptyList()
             } else if (strategy.targetGameId == "ALL") {
-                val activeGameId = chronological.last().gameId
-                chronological.filter { it.gameId == activeGameId }
+                if (resolvedAllGameId != null) {
+                    chronological.filter { it.gameId.equals(resolvedAllGameId, ignoreCase = true) }
+                } else {
+                    emptyList()
+                }
             } else {
-                chronological.filter { it.gameId == strategy.targetGameId }
+                chronological.filter { it.gameId.equals(strategy.targetGameId, ignoreCase = true) }
             }
 
-            val prog = computeSingleStrategyProgress(strategy, scoped, nowMs)
+            val prog = computeSingleStrategyProgress(strategy, scoped, nowMs, activeGameId)
             if (bestProgress == null ||
                 (prog.isMatched && !bestProgress.isMatched) ||
                 (prog.isMatched == bestProgress.isMatched && prog.progressPercent > bestProgress.progressPercent)
@@ -1169,17 +1208,34 @@ class PatternDetectionEngine {
                 bestProgress = prog
             }
         }
-        return bestProgress ?: PatternProgress()
+        return bestProgress ?: PatternProgress(
+            ruleName = "Monitoring",
+            matchedCount = 0,
+            requiredCount = 1,
+            isMatched = false,
+            signalStage = PatternSignalStage.NONE,
+            statusText = "Waiting for qualifying signal in ${activeGameId ?: "active game"}"
+        )
+    }
+
+    private fun isOccurrenceSignatureForOtherGame(sig: String, activeGameId: String?): Boolean {
+        if (activeGameId.isNullOrBlank() || sig.isBlank() || sig.startsWith("specTime_")) return false
+        if (sig.contains("_${activeGameId}_", ignoreCase = true)) return false
+        val extracted = Regex("^(?:stratA|stratA_appr|stratB|stratC|timeWait)_\\d+_([a-zA-Z0-9-]+)_")
+            .find(sig)?.groupValues?.getOrNull(1)
+        return !extracted.isNullOrBlank() && !extracted.equals(activeGameId, ignoreCase = true)
     }
 
     private fun computeSingleStrategyProgress(
         strategy: CustomPatternStrategy,
         scoped: List<CrashRecord>,
-        nowMs: Long
+        nowMs: Long,
+        activeGameId: String? = null
     ): PatternProgress {
         val sig = strategy.lastTriggeredOccurrenceKey.orEmpty()
         val canonicalId = com.example.data.model.ContinuousRecoveryTargets.resolveId(strategy)
-        if (strategy.currentlyReached && sig.isNotBlank()) {
+        val wrongGameSig = isOccurrenceSignatureForOtherGame(sig, activeGameId)
+        if (strategy.currentlyReached && sig.isNotBlank() && !wrongGameSig) {
             return PatternProgress(
                 ruleName = strategy.name,
                 matchedCount = 1,

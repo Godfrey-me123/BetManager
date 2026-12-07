@@ -212,12 +212,6 @@ class BetManagerRepository(
      * while preserving user settings, strategies, alarm/notification preferences, and overlay positions.
      */
     suspend fun clearSessionData() {
-        dao.clearRounds()
-        dao.clearCrashRecords()
-        dao.clearMultiplierRecords()
-        dao.clearPatternOccurrences()
-        dao.clearNotificationHistory()
-        dao.clearLogs()
         prefs.edit()
             .remove(KEY_CURRENT_STAKE)
             .remove(KEY_CONSECUTIVE_LOSSES)
@@ -232,6 +226,15 @@ class BetManagerRepository(
             .remove(KEY_CASHOUT_HAND_DROP_BOUNDS)
             .remove(KEY_GAME_SESSION_SNAPSHOT)
             .commit()
+    }
+
+    suspend fun clearHistoryData() {
+        dao.clearRounds()
+        dao.clearCrashRecords()
+        dao.clearMultiplierRecords()
+        dao.clearPatternOccurrences()
+        dao.clearNotificationHistory()
+        dao.clearLogs()
     }
 
     fun getGameSessionSnapshot(): GameSessionSnapshot? {
@@ -252,12 +255,12 @@ class BetManagerRepository(
 
     fun getSavedCurrentStake(defaultBase: Double): Double {
         val raw = prefs.getFloat(KEY_CURRENT_STAKE, -1f)
-        return if (raw > 0f) raw.toDouble() else defaultBase
+        return if (raw > 0f) com.example.data.engine.StakeCalculator.roundCurrency(raw.toDouble()) else defaultBase
     }
 
     fun getSavedRecoveryDeficit(): Double {
         val raw = prefs.getFloat(KEY_RECOVERY_DEFICIT, 0f)
-        return if (raw > 0f) raw.toDouble() else 0.0
+        return if (raw > 0f) com.example.data.engine.StakeCalculator.roundCurrency(raw.toDouble()) else 0.0
     }
 
     fun saveSessionProgression(currentStake: Double, consecutiveLosses: Int, recoveryDeficit: Double = 0.0) {

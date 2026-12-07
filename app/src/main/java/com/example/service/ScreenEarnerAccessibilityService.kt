@@ -554,7 +554,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         if (::engine.isInitialized) {
-            engine.stop("accessibility interrupted")
+            engine.pauseForAccessibilityInterruption("accessibility interrupted", detached = false)
         }
     }
 

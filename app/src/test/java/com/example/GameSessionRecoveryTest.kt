@@ -1192,4 +1192,144 @@ class GameSessionRecoveryTest {
             db.close()
         }
     }
+
+    // ------------------------------------------------------------------
+    // Test 11 — Temporary accessibility interruption resumes safely & waits for fresh signal
+    // ------------------------------------------------------------------
+    @Test
+    fun `test 11 temporary accessibility interruption preserves stake recovery and waits for fresh signal on reconnect`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        try {
+            app.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 10.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    bettingMode = BettingMode.BET_EVERY_ROUND,
+                    scanHeartbeatMs = 60_000L
+                ).normalized()
+            )
+            // Seed active recovery progression: 1 loss -> next stake 20.0
+            repo.saveSessionProgression(20.0, 1, 10.0)
+
+            val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime })
+            platform.focusedTarget = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "1.00", isEditable = true, isClickable = true)
+            platform.currentStakeText = "1.00"
+            platform.currentScreen = gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.50, 2.20), phase = GamePhase.IN_FLIGHT, stakeText = "1.00")
+
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher))
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+            engine.start()
+            runCurrent()
+            waitUntilEngineStarted(engine, scheduler, 20.0) { runCurrent() }
+
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.50, 2.20), phase = GamePhase.IN_FLIGHT, stakeText = "1.00"))
+            runCurrent()
+            assertTrue(engine.state.value.isRunning)
+            assertEquals(20.0, engine.state.value.currentStake, 0.01)
+
+            // Accessibility service temporarily interrupted (onInterrupt) -> pauses without wiping progression
+            engine.pauseForAccessibilityInterruption("accessibility interrupted", detached = false)
+            runCurrent()
+            assertFalse(engine.state.value.isRunning)
+            assertEquals(20.0, engine.state.value.currentStake, 0.01)
+            assertEquals(1, engine.state.value.consecutiveLosses)
+            assertEquals(GameRecoveryState.RECOVERY_PENDING, engine.state.value.recoveryState)
+
+            // Reconnects on BETTING_OPEN -> auto-resumes, syncs first without immediate bet even in BET_EVERY_ROUND!
+            platform.currentScreen = gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.50, 2.20), phase = GamePhase.BETTING_OPEN, stakeText = "1.00")
+            val newScheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            engine.attachAccessibility(AutoTouchDriver(platform), newScheduler)
+            runCurrent()
+            waitUntilEngineStarted(engine, newScheduler, 20.0) { runCurrent() }
+
+            assertTrue(platform.setTextHistory.isEmpty())
+            assertTrue(engine.state.value.isRunning)
+            assertEquals(20.0, engine.state.value.currentStake, 0.01)
+            assertEquals(1, engine.state.value.consecutiveLosses)
+
+            // Subsequent fresh round after reconnect sync now places bet at preserved stake 20.00!
+            testScheduler.advanceTimeBy(3000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(2.40, 1.50, 2.20), phase = GamePhase.BETTING_OPEN, stakeText = "1.00"))
+            runCurrent()
+            assertEquals(listOf("20.00"), platform.setTextHistory)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Test 12 — Game-specific pending bets remain isolated when another game appears
+    // ------------------------------------------------------------------
+    @Test
+    fun `test 12 pending bet in Aviator is not falsely settled or corrupted by JetX screen events`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        try {
+            app.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 10.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    bettingMode = BettingMode.BET_EVERY_ROUND,
+                    scanHeartbeatMs = 60_000L
+                ).normalized()
+            )
+
+            val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime })
+            platform.focusedTarget = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "1.00", isEditable = true, isClickable = true)
+            platform.currentStakeText = "1.00"
+            platform.currentScreen = gameSnapshot(testScheduler.currentTime, stakeText = "1.00")
+
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher))
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+            engine.start()
+            runCurrent()
+            waitUntilEngineStarted(engine, scheduler, 10.0) { runCurrent() }
+
+            // Place a confirmed Aviator bet (10.00)
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(2.10, 3.00), stakeText = "1.00"))
+            runCurrent()
+            assertEquals(listOf("10.00"), platform.setTextHistory)
+            assertTrue(engine.hasActiveBetLock())
+
+            // Wrong game (JetX) crashes low (1.10x) -> must NOT settle Aviator's active/pending bet!
+            val jetxCrash = gameSnapshot(
+                nowMs = testScheduler.currentTime + 2000L,
+                ribbon = listOf(1.10, 2.50),
+                phase = GamePhase.CRASHED,
+                fullUrl = "https://www.betpawa.co.tz/jetx",
+                gameName = "JetX",
+                gameId = "jetx",
+                stakeText = "10.00"
+            )
+            testScheduler.advanceTimeBy(2000L)
+            emitScreen(engine, platform, jetxCrash)
+            runCurrent()
+            assertEquals(10.0, engine.state.value.currentStake, 0.01)
+            assertEquals(0, engine.state.value.consecutiveLosses)
+            assertTrue(engine.hasActiveBetLock())
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
 }

@@ -27,10 +27,12 @@ object StakeCalculator {
         currentDeficit: Double = 0.0,
         targetMultiplier: Double = 2.0,
         resetAfterWin: Boolean = true,
-        actualProfit: Double? = null
+        actualProfit: Double? = null,
+        minStake: Double = 0.0,
+        maxStake: Double = 0.0
     ): StakeProgressionResult {
-        val safeBase = roundCurrency(baseStake.coerceAtLeast(0.01))
-        val safePrev = roundCurrency(previousStake.coerceAtLeast(safeBase))
+        val safeBase = clampStake(baseStake, minStake, maxStake)
+        val safePrev = clampStake(previousStake.coerceAtLeast(safeBase), minStake, maxStake)
         val winProfit = (actualProfit ?: (safePrev * (targetMultiplier.coerceAtLeast(1.01) - 1.0))).coerceAtLeast(0.0)
 
         val newDeficit = (currentDeficit - winProfit).coerceAtLeast(0.0)
@@ -43,7 +45,7 @@ object StakeCalculator {
         }
 
         return StakeProgressionResult(
-            nextStake = roundCurrency(nextStake),
+            nextStake = clampStake(nextStake, minStake, maxStake),
             consecutiveLosses = if (fullyRecovered) 0 else previousConsecutiveLosses.coerceAtLeast(0),
             shouldStop = false,
             recoveryDeficit = roundCurrency(newDeficit)
@@ -57,10 +59,12 @@ object StakeCalculator {
         addAmount: Double = 10.0,
         previousConsecutiveLosses: Int = 0,
         stopAfterLosses: Int = 3,
-        currentDeficit: Double = 0.0
+        currentDeficit: Double = 0.0,
+        minStake: Double = 0.0,
+        maxStake: Double = 0.0
     ): StakeProgressionResult {
-        val safeBase = roundCurrency(baseStake.coerceAtLeast(0.01))
-        val safePrev = roundCurrency(previousStake.coerceAtLeast(safeBase))
+        val safeBase = clampStake(baseStake, minStake, maxStake)
+        val safePrev = clampStake(previousStake.coerceAtLeast(safeBase), minStake, maxStake)
         val newLossStreak = previousConsecutiveLosses + 1
         val newDeficit = roundCurrency(currentDeficit + safePrev)
 
@@ -84,14 +88,25 @@ object StakeCalculator {
         }
 
         return StakeProgressionResult(
-            nextStake = roundCurrency(computed),
+            nextStake = clampStake(computed, minStake, maxStake),
             consecutiveLosses = newLossStreak,
             shouldStop = false,
             recoveryDeficit = newDeficit
         )
     }
 
+    fun clampStake(value: Double, minStake: Double = 0.0, maxStake: Double = 0.0): Double {
+        var result = roundCurrency(value.coerceAtLeast(0.01))
+        if (minStake > 0.0) {
+            result = result.coerceAtLeast(roundCurrency(minStake.coerceAtLeast(0.01)))
+        }
+        if (maxStake > 0.0) {
+            result = result.coerceAtMost(roundCurrency(maxStake.coerceAtLeast(0.01)))
+        }
+        return roundCurrency(result)
+    }
+
     fun formatStake(value: Double): String = String.format(java.util.Locale.US, "%.2f", roundCurrency(value))
 
-    private fun roundCurrency(value: Double): Double = (value * 100.0).roundToLong() / 100.0
+    fun roundCurrency(value: Double): Double = (value * 100.0).roundToLong() / 100.0
 }
