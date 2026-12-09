@@ -138,7 +138,8 @@ class GameSessionRecoveryManager {
             )
         }
 
-        if (!isSameBettingPlatform(saved, map)) {
+        val exitedToLauncher = AccessibilityController.isLauncherPackage(map.packageName)
+        if (!isSameBettingPlatform(saved, map) && !exitedToLauncher) {
             // Switched to another app or left the betting platform entirely -> NEVER trigger recovery
             val resetState = if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
                 GameRecoveryState.RECOVERY_FAILED
@@ -439,6 +440,34 @@ class GameSessionRecoveryManager {
             saved.urlFailureCount
         }
 
+        val currentUrlLower = map.fullUrl?.trim()?.lowercase(Locale.US).orEmpty()
+        val savedGameToken = saved.gameId.takeIf { it.isNotBlank() && it != "unknown" }
+            ?: saved.gameTitle.trim().lowercase(Locale.US)
+        val onLauncher = AccessibilityController.isLauncherPackage(map.packageName)
+        val alreadyOnSavedGameUrl = !onLauncher &&
+            !wrongGameActive &&
+            currentUrlLower.isNotBlank() &&
+            savedGameToken.isNotBlank() &&
+            currentUrlLower.contains(savedGameToken) &&
+            screenType != PlatformScreenType.PLATFORM_HOME &&
+            screenType != PlatformScreenType.GAME_LOBBY &&
+            screenType != PlatformScreenType.LOGIN_SCREEN
+
+        if (alreadyOnSavedGameUrl) {
+            return RecoveryEvaluation(
+                updatedSnapshot = saved.copy(
+                    recoveryState = GameRecoveryState.RECOVERY_PENDING,
+                    recoveryStatusMessage = "Waiting for game controls",
+                    updatedAtMs = eventTimeMs
+                ),
+                recoveryState = GameRecoveryState.RECOVERY_PENDING,
+                statusMessage = "Waiting for game controls",
+                blockAutoBet = true,
+                pauseCrashTracking = true,
+                suppressStaleBetClear = true
+            )
+        }
+
         // Priority 1: Saved full game URL inside browser platform (never invent URLs)
         val savedUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
         if (driver != null && saved.isBrowserPlatform && savedUrl != null && urlFailures < 1 && !wrongGameActive) {
@@ -465,8 +494,12 @@ class GameSessionRecoveryManager {
         }
 
         // Priority 2: Click exact matching game card/link from scanned accessibility / OCR targets
-        val targets = map.clickableTargets.ifEmpty {
-            driver?.findVisibleClickableTargets().orEmpty()
+        val targets = if (onLauncher) {
+            emptyList()
+        } else {
+            map.clickableTargets.ifEmpty {
+                driver?.findVisibleClickableTargets().orEmpty()
+            }
         }
         val exactGameTarget = findMatchingGameTarget(saved, targets)
         if (driver != null && exactGameTarget != null) {
@@ -493,7 +526,7 @@ class GameSessionRecoveryManager {
         }
 
         // Priority 3: Safe section navigation when on an unrelated platform sub-page or wrong game
-        if (driver != null && (screenType == PlatformScreenType.OTHER_PLATFORM_PAGE || screenType == PlatformScreenType.PLATFORM_HOME || wrongGameActive)) {
+        if (driver != null && !onLauncher && (screenType == PlatformScreenType.OTHER_PLATFORM_PAGE || screenType == PlatformScreenType.PLATFORM_HOME || wrongGameActive)) {
             val navTarget = findLobbyNavigationTarget(targets)
             if (navTarget != null) {
                 val clickRes = driver.clickTarget(navTarget, allowDebounceSkip = false)

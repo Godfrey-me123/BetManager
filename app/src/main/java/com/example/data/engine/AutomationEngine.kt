@@ -203,7 +203,9 @@ class AutomationEngine(
     private var previousPhase: GamePhase = GamePhase.UNKNOWN
     private var roundCounter: Long = 0L
     private var roundEpochCounter: Long = 0L
+    private var lastCompletedRoundEpochId: Long = 0L
     private var latestConfirmedBetEpoch: Long = 0L
+    private var liveMultiplierSequenceCounter: Long = 0L
     private var calibratedBetBounds: RectBounds? = repository.getCalibratedBetBounds()
     private var calibratedHandBounds: RectBounds? = repository.getCalibratedHandBounds()
     private var calibratedCashOutBounds: RectBounds? = repository.getCalibratedCashOutBounds()
@@ -225,6 +227,8 @@ class AutomationEngine(
     private var ownAppPackageName: String? = null
     private var exitAlarmTriggeredForDeparture: Boolean = false
     private var activeExitAlarmTitle: String? = null
+    private var lastPreEditKey: String? = null
+    private var lastPreEditAtMs: Long = 0L
 
     private data class TimedCashOutSession(
         val betId: String,
@@ -333,6 +337,11 @@ class AutomationEngine(
     fun hasActiveRecoveryFlow(): Boolean =
         activeSessionSnapshot?.let { it.sessionActive && !it.intentionallyStopped && it.recoveryState.isInRecoveryFlow } == true
 
+    fun hasIdentifiedActiveGameSession(): Boolean =
+        activeSessionSnapshot?.let {
+            it.sessionActive && !it.intentionallyStopped && it.hasIdentifiedGameAndPlatform
+        } == true
+
     fun currentSessionSnapshot(): GameSessionSnapshot? = activeSessionSnapshot
 
     fun markSignatureConsumed(signature: String) {
@@ -395,10 +404,10 @@ class AutomationEngine(
             repository.saveConsumedTriggerSignature(progFromRounds.triggerSignature)
         }
         if (liveRecordedMultipliers.isNotEmpty()) {
-            val total = liveRecordedMultipliers.size
+            val latestOrder = (liveMultiplierSequenceCounter - 1L).coerceAtLeast((liveRecordedMultipliers.size - 1).toLong())
             val synthetic = liveRecordedMultipliers.mapIndexed { idx, m ->
                 RoundRecord(
-                    roundId = "M-${total - 1 - idx}",
+                    roundId = "M-${(latestOrder - idx).coerceAtLeast(0L)}",
                     timestampMs = nowMs - idx * 5000L,
                     crashMultiplier = m
                 )
@@ -971,7 +980,7 @@ class AutomationEngine(
 
             val restoredLifecycle = when {
                 activeBet != null -> BetLifecycleState.WAITING_FOR_RESULT
-                pendingSettlementBets.any { it.isTapUncertain } -> BetLifecycleState.BET_DISPATCHED
+                pendingSettlementBets.any { it.isTapUncertain && it.roundEpochId >= roundEpochCounter } -> BetLifecycleState.BET_DISPATCHED
                 else -> BetLifecycleState.WAITING_FOR_SIGNAL
             }
             _state.update {
@@ -1127,6 +1136,8 @@ class AutomationEngine(
         crashTracker.resetSession()
         patternAlertManager?.clearNotifications()
         liveRecordedMultipliers.clear()
+        liveMultiplierSequenceCounter = 0L
+        lastCompletedRoundEpochId = 0L
         roundBetAcceptedSignatures.clear()
         initialHistoricalCrashKeys.clear()
         sessionObservedCrashKeys.clear()
@@ -1188,7 +1199,9 @@ class AutomationEngine(
                 lastNonFlightLiveMultiplier = null
                 roundCounter = 0L
                 roundEpochCounter = 0L
+                lastCompletedRoundEpochId = 0L
                 latestConfirmedBetEpoch = 0L
+                liveMultiplierSequenceCounter = 0L
                 activeSessionSnapshot = null
                 sessionIntentionallyStopped = false
                 pausedByAccessibilityInterruption = false
@@ -1247,6 +1260,7 @@ class AutomationEngine(
         lockedAtMs = 0L
         sawCancelOrFlightAfterBet = false
         sawFlightOrCrashAfterBet = false
+        driver?.clearDebounceGroup("bet")
     }
 
     private fun resolveScreenGameId(map: ScreenMap): String =
@@ -1273,7 +1287,7 @@ class AutomationEngine(
                 BetLifecycleState.BET_DISPATCHED ->
                     next == BetLifecycleState.BET_CONFIRMED || next == BetLifecycleState.SETTLED || next == BetLifecycleState.WAITING_FOR_SIGNAL
                 BetLifecycleState.BET_CONFIRMED ->
-                    next == BetLifecycleState.WAITING_FOR_RESULT || next == BetLifecycleState.SETTLED
+                    next == BetLifecycleState.WAITING_FOR_RESULT || next == BetLifecycleState.SETTLED || next == BetLifecycleState.WAITING_FOR_SIGNAL
                 BetLifecycleState.WAITING_FOR_RESULT ->
                     next == BetLifecycleState.SETTLED || next == BetLifecycleState.WAITING_FOR_SIGNAL
                 BetLifecycleState.SETTLED ->
@@ -1333,18 +1347,23 @@ class AutomationEngine(
 
         if (transitionedToNewBetting || openBetButtonProvesIdle || canvasFallbackCleared) {
             val currentActive = activeBet
-            if (currentActive != null && (sawCancelOrFlightAfterBet || transitionedToNewBetting || forceRecoveredCheck || elapsedMs >= 1_500L)) {
-                val waitForCrashRead = transitionedToNewBetting ||
-                    forceRecoveredCheck ||
-                    sawFlightOrCrashAfterBet ||
-                    (openBetButtonProvesIdle && elapsedMs >= 2_500L)
-                upsertPendingBet(
-                    currentActive.copy(
-                        createdAtMs = pendingTimestampMs,
-                        awaitingDelayedCrashRead = waitForCrashRead,
-                        canClaimScreenBanner = true
+            if (currentActive != null) {
+                if (currentActive.roundEpochId > 0L) {
+                    lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, currentActive.roundEpochId)
+                }
+                if (sawCancelOrFlightAfterBet || transitionedToNewBetting || forceRecoveredCheck || elapsedMs >= 1_500L) {
+                    val waitForCrashRead = transitionedToNewBetting ||
+                        forceRecoveredCheck ||
+                        sawFlightOrCrashAfterBet ||
+                        (openBetButtonProvesIdle && elapsedMs >= 2_500L)
+                    upsertPendingBet(
+                        currentActive.copy(
+                            createdAtMs = pendingTimestampMs,
+                            awaitingDelayedCrashRead = waitForCrashRead,
+                            canClaimScreenBanner = true
+                        )
                     )
-                )
+                }
             }
             if (!sawFlightOrCrashAfterBet && !transitionedToNewBetting && !forceRecoveredCheck) {
                 lastBetTapRoundKey = computeRoundKey(map)
@@ -1913,7 +1932,9 @@ class AutomationEngine(
                             map.platformScreenType != com.example.service.PlatformScreenType.LOADING_OR_ERROR)
                     )
                 val isOwnApp = !ownAppPackageName.isNullOrBlank() && map.packageName == ownAppPackageName
-                val isIgnoredPkg = AccessibilityController.isIgnoredSystemPackage(map.packageName, ownAppPackageName.orEmpty())
+                val isLauncherExit = AccessibilityController.isLauncherPackage(map.packageName)
+                val isIgnoredPkg = AccessibilityController.isIgnoredSystemPackage(map.packageName, ownAppPackageName.orEmpty()) &&
+                    !isLauncherExit
                 val isExternalExit = !map.gameWindowFound &&
                     map.packageName.isNotBlank() &&
                     !isOwnApp &&
@@ -1948,6 +1969,7 @@ class AutomationEngine(
         if (effectiveGameValid && map.gameWindowFound) {
             if (lastActiveObservedGameId != null && !lastActiveObservedGameId.equals(currentScreenGameId, ignoreCase = true)) {
                 liveRecordedMultipliers.clear()
+                liveMultiplierSequenceCounter = 0L
                 crashTracker.resetSession()
                 previousPhase = GamePhase.UNKNOWN
                 lastNonFlightLiveMultiplier = null
@@ -2087,6 +2109,9 @@ class AutomationEngine(
                         allowNoBetOnUnconfirmedTimeout = timedOut
                     )
                     if (settled) {
+                        if (pending.roundEpochId > 0L) {
+                            lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, pending.roundEpochId)
+                        }
                         removePendingBet(pending.roundSignature)
                         anySettled = true
                     }
@@ -2115,6 +2140,7 @@ class AutomationEngine(
         val lastNewIdx = crashUpdate.newCrashMultipliers.lastIndex
         crashUpdate.newCrashMultipliers.forEachIndexed { idx, crashMult ->
             liveRecordedMultipliers.add(0, crashMult)
+            liveMultiplierSequenceCounter++
             while (liveRecordedMultipliers.size > 50) {
                 liveRecordedMultipliers.removeAt(liveRecordedMultipliers.size - 1)
             }
@@ -2177,6 +2203,11 @@ class AutomationEngine(
         var customTriggeredDecision: StrategyDecision? = null
         if (customStrategies.isNotEmpty()) {
             val activeGameId = currentScreenGameId
+            val sanitizedActiveGameId = activeGameId.trim().lowercase().replace(Regex("[^a-z0-9_]"), "_")
+            fun keyMatchesActiveGame(occKey: String): Boolean =
+                occKey.startsWith("specTime_") ||
+                    occKey.contains("_${activeGameId}_", ignoreCase = true) ||
+                    occKey.contains("_${sanitizedActiveGameId}_", ignoreCase = true)
             val stratById = customStrategies.associateBy { it.id }
             val crashBatch = if (allCrashRecords.isNotEmpty()) {
                 patternDetectionEngine.evaluateStrategiesOnCrashRecords(
@@ -2215,9 +2246,7 @@ class AutomationEngine(
                 allEvents.forEach { ev ->
                     strategyNotificationManager?.dispatchPatternAlert(ev, notifSettings, nowMs)
                     val eventGameMatches = ev.strategy.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                        (ev.strategy.targetGameId == "ALL" &&
-                            (ev.occurrenceKey.startsWith("specTime_") ||
-                                ev.occurrenceKey.contains("_${activeGameId}_", ignoreCase = true)))
+                        (ev.strategy.targetGameId == "ALL" && keyMatchesActiveGame(ev.occurrenceKey))
                     val isNewlyObservedRecord = if (ev.triggeringRecordKey != null && initialHistoricalCrashKeys.contains(ev.triggeringRecordKey)) {
                         false
                     } else {
@@ -2263,8 +2292,7 @@ class AutomationEngine(
                 val activeReached = timeBatch.updatedStrategies.firstOrNull {
                     val sig = it.lastTriggeredOccurrenceKey.orEmpty()
                     val gameMatches = it.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                        (it.targetGameId == "ALL" &&
-                            (sig.startsWith("specTime_") || sig.contains("_${activeGameId}_", ignoreCase = true)))
+                        (it.targetGameId == "ALL" && keyMatchesActiveGame(sig))
                     val isNewlyObserved = sig.isNotBlank() &&
                         !initialHistoricalCrashKeys.any { hKey -> sig.contains(hKey) } &&
                         it.lastNotifiedAtMs >= engineStartedAtMs
@@ -2277,8 +2305,7 @@ class AutomationEngine(
                     timeBatch.updatedStrategies.firstOrNull {
                         val sig = it.lastTriggeredOccurrenceKey.orEmpty()
                         val gameMatches = it.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                            (it.targetGameId == "ALL" &&
-                                (sig.startsWith("specTime_") || sig.contains("_${activeGameId}_", ignoreCase = true)))
+                            (it.targetGameId == "ALL" && keyMatchesActiveGame(sig))
                         it.isEnabled && it.currentlyReached &&
                             gameMatches &&
                             sig.isNotBlank() &&
@@ -2346,6 +2373,9 @@ class AutomationEngine(
                     val preCheckOutcome = resolveVerifiedOutcome(recoveredPending, 0.0, map, crashKnown = false)
                     if (preCheckOutcome.won != null) {
                         if (settleWithoutCrashRead(recoveredPending, config, map)) {
+                            if (recoveredPending.roundEpochId > 0L) {
+                                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, recoveredPending.roundEpochId)
+                            }
                             removePendingBet(recoveredPending.roundSignature)
                             anyRecoveredSettled = true
                         }
@@ -2365,6 +2395,8 @@ class AutomationEngine(
 
         if (roundEpochCounter == 0L && effectiveGameValid) {
             roundEpochCounter = 1L
+        } else if (effectiveGameValid && map.phase == GamePhase.BETTING_OPEN && roundEpochCounter <= lastCompletedRoundEpochId) {
+            roundEpochCounter = maxOf(roundEpochCounter + 1L, lastCompletedRoundEpochId + 1L)
         } else if (transitionedToNewBettingRound || recoveredRoundEnded) {
             roundEpochCounter++
         }
@@ -2373,9 +2405,7 @@ class AutomationEngine(
             pendingSettlementBets.none { it.isTapUncertain && it.roundEpochId >= roundEpochCounter }
         ) {
             val curLifecycle = _state.value.betLifecycleState
-            if (curLifecycle == BetLifecycleState.BET_DISPATCHED ||
-                curLifecycle == BetLifecycleState.WAITING_FOR_RESULT
-            ) {
+            if (curLifecycle != BetLifecycleState.WAITING_FOR_SIGNAL) {
                 transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
             }
         }
@@ -2394,7 +2424,8 @@ class AutomationEngine(
                 rules = rules,
                 multipliersNewestFirst = liveRecordedMultipliers,
                 consumedSignatures = consumedPatternSignatures,
-                nowMs = nowMs
+                nowMs = nowMs,
+                latestOrderIndex = (liveMultiplierSequenceCounter - 1L).coerceAtLeast((liveRecordedMultipliers.size - 1).toLong())
             )
         } else {
             StrategyEvaluator.evaluateWithProgress(
@@ -2709,6 +2740,100 @@ class AutomationEngine(
                     }
                 }
             }
+        } else if (allowAutoBet &&
+            allowByRecovery &&
+            effectiveGameValid &&
+            !awaitingConfirmedDelayedCrash
+        ) {
+            maybePreEditStake(
+                map = map,
+                config = config,
+                currentScreenGameId = currentScreenGameId,
+                betButtonLooksClean = betButtonLooksClean,
+                calibratedTarget = calibratedTarget,
+                nowMs = nowMs
+            )
+        }
+    }
+
+    private suspend fun maybePreEditStake(
+        map: ScreenMap,
+        config: StrategyConfig,
+        currentScreenGameId: String,
+        betButtonLooksClean: Boolean,
+        calibratedTarget: RectBounds?,
+        nowMs: Long
+    ) {
+        val currentDriver = driver ?: return
+        val stakeField = map.stakeField ?: return
+        if (!_state.value.isRunning || sessionIntentionallyStopped) return
+        if (!map.gameWindowFound || !betButtonLooksClean) return
+        if (map.cancelButton != null || map.cashOutButton != null) return
+        if (activeBet != null || lockedRoundKey != null || isBetActionPending) return
+        if (_state.value.betLifecycleState != BetLifecycleState.WAITING_FOR_SIGNAL) return
+        if (pendingSettlementBets.any { !it.isTapUncertain && betMatchesScreenGame(it, currentScreenGameId) }) return
+
+        val phaseAllowsPreEdit = when (map.phase) {
+            GamePhase.BETTING_OPEN, GamePhase.CRASHED -> true
+            GamePhase.IN_FLIGHT -> map.betButton?.isEnabled == true && map.betButton.isVisible
+            GamePhase.UNKNOWN -> false
+        }
+        if (!phaseAllowsPreEdit) return
+        if (!stakeField.isVisible || !stakeField.isEnabled || !stakeField.isEditable) return
+
+        val desiredStake = StakeCalculator.clampStake(_state.value.currentStake, config.minStake, config.maxStake)
+        if (!desiredStake.isFinite() || desiredStake <= 0.0) return
+
+        val currentFieldValue = AccessibilityController.parseNumericValue(stakeField.primaryText())
+        if (currentFieldValue != null && kotlin.math.abs(currentFieldValue - desiredStake) <= config.stakeTolerance) {
+            lastPreEditKey = null
+            return
+        }
+
+        val formattedStake = StakeCalculator.formatStake(desiredStake)
+        val attemptKey = "$roundEpochCounter:${map.phase.name}:$formattedStake:${stakeField.primaryText()}"
+        if (lastPreEditKey == attemptKey && (nowMs - lastPreEditAtMs) in 0L until 700L) {
+            return
+        }
+
+        val preferredPanelBounds = calibratedTarget ?: map.betButton?.bounds
+        val fastOnly = map.phase != GamePhase.BETTING_OPEN
+        if (!sequenceMutex.tryLock()) return
+        try {
+            if (!_state.value.isRunning ||
+                sessionIntentionallyStopped ||
+                activeBet != null ||
+                lockedRoundKey != null ||
+                isBetActionPending
+            ) {
+                return
+            }
+            lastPreEditKey = attemptKey
+            lastPreEditAtMs = nowMs
+            val result = currentDriver.setVerifiedNumericField(
+                fieldBounds = stakeField.bounds,
+                initialTarget = stakeField,
+                expectedValue = desiredStake,
+                formattedText = formattedStake,
+                tolerance = config.stakeTolerance,
+                fieldLabel = "stake",
+                preferredBetPanelBounds = preferredPanelBounds,
+                fastOnly = fastOnly
+            )
+            if (result.success) {
+                if (result.usedTouchTap && currentDriver.hasImeWindow()) {
+                    currentDriver.closeKeyboardAndWaitLayoutSettleDetailed(
+                        preferredBetPanelBounds = preferredPanelBounds
+                    )
+                }
+                repository.log(
+                    LogCategory.DETECTION,
+                    "Pre-edited stake to $formattedStake (${map.phase.name})",
+                    "Read-back=${result.readBackText}"
+                )
+            }
+        } finally {
+            sequenceMutex.unlock()
         }
     }
 
@@ -2721,7 +2846,13 @@ class AutomationEngine(
         customProgressOverride: PatternProgress? = null,
         onResult: ((Boolean, String) -> Unit)? = null
     ) {
-        val seq = betSequence ?: return
+        val seq = betSequence ?: run {
+            if (_state.value.betLifecycleState == BetLifecycleState.SIGNAL_CONFIRMED) {
+                transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+            }
+            onResult?.invoke(false, "Accessibility service not ready")
+            return
+        }
         val config = repository.getConfig()
         val rules = repository.getRules()
         val recentRounds = repository.getRecentRounds()
@@ -2764,7 +2895,8 @@ class AutomationEngine(
                     rules = rules,
                     multipliersNewestFirst = liveRecordedMultipliers,
                     consumedSignatures = consumedPatternSignatures,
-                    nowMs = nowMs
+                    nowMs = nowMs,
+                    latestOrderIndex = (liveMultiplierSequenceCounter - 1L).coerceAtLeast((liveRecordedMultipliers.size - 1).toLong())
                 )
             } else {
                 StrategyEvaluator.evaluateWithProgress(
@@ -2996,6 +3128,7 @@ class AutomationEngine(
                         repository.log(LogCategory.BET, "TAP_UNCERTAIN recorded for round $roundKey", "Bet tap dispatched but confirmation delayed; round locked against retry")
                     } else {
                         transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+                        driver?.clearDebounceGroup("bet")
                     }
                     val stoppedByLimit = result.reason.startsWith("Stopped:")
                     if (stoppedByLimit) {
@@ -3047,6 +3180,15 @@ class AutomationEngine(
                 }
             } finally {
                 isBetActionPending = false
+                if (activeBet == null && !hasPendingBetForRound(roundKey)) {
+                    val lifecycleAfter = _state.value.betLifecycleState
+                    if (lifecycleAfter == BetLifecycleState.SIGNAL_CONFIRMED ||
+                        lifecycleAfter == BetLifecycleState.BET_REQUESTED ||
+                        lifecycleAfter == BetLifecycleState.BET_DISPATCHED
+                    ) {
+                        transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+                    }
+                }
             }
         }
     }
@@ -3533,6 +3675,9 @@ class AutomationEngine(
                 timestampMs = recordTimestampMs,
                 explicitRoundId = roundId
             )
+            if (bet.roundEpochId > 0L) {
+                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+            }
             if (isSettlingActiveBet) {
                 releaseBetLock()
             } else if (lockedRoundKey == roundSig) {
@@ -3540,7 +3685,7 @@ class AutomationEngine(
                 lockedAtMs = 0L
             }
             removePendingBet(roundSig)
-            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain }) {
+            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundEpochId >= roundEpochCounter }) {
                 transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
             }
             persistSnapshotAfterChange(config, latestMap, recordTimestampMs)
@@ -3596,6 +3741,9 @@ class AutomationEngine(
                 )
             )
             if (isSettlingActiveBet) {
+                if (bet.roundEpochId > 0L) {
+                    lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+                }
                 releaseBetLock()
             } else if (lockedRoundKey == roundSig) {
                 lockedRoundKey = null
@@ -3661,6 +3809,9 @@ class AutomationEngine(
 
             repository.log(LogCategory.RESULT, resultLine, "Crash ${StakeCalculator.formatStake(crashMult)}x")
 
+            if (bet.roundEpochId > 0L) {
+                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+            }
             if (isSettlingActiveBet) {
                 releaseBetLock()
             } else if (lockedRoundKey == roundSig) {
@@ -3668,7 +3819,7 @@ class AutomationEngine(
                 lockedAtMs = 0L
             }
             removePendingBet(roundSig)
-            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain }) {
+            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundEpochId >= roundEpochCounter }) {
                 transitionBetLifecycle(BetLifecycleState.SETTLED)
                 transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
             }
@@ -3831,6 +3982,9 @@ class AutomationEngine(
         val targetMult = bet.targetMultiplier.coerceAtLeast(1.01)
         if (outcome.isNoBet) {
             settledBetSignatures.add(bet.roundSignature)
+            if (bet.roundEpochId > 0L) {
+                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+            }
             if (lockedRoundKey == bet.roundSignature) {
                 lockedRoundKey = null
                 lockedAtMs = 0L
@@ -3843,7 +3997,7 @@ class AutomationEngine(
                 siteUrl = latestMap.siteUrl,
                 timestampMs = System.currentTimeMillis()
             )
-            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundSignature != bet.roundSignature }) {
+            if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundSignature != bet.roundSignature && it.roundEpochId >= roundEpochCounter }) {
                 transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
             }
             return true
@@ -3896,7 +4050,14 @@ class AutomationEngine(
             if (knownCrash != null) "Crash ${StakeCalculator.formatStake(knownCrash)}x; settled from delayed balance evidence"
             else "Crash number was not read; settled from screen evidence"
         )
-        if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundSignature != bet.roundSignature }) {
+        if (bet.roundEpochId > 0L) {
+            lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+        }
+        if (lockedRoundKey == bet.roundSignature) {
+            lockedRoundKey = null
+            lockedAtMs = 0L
+        }
+        if (activeBet == null && pendingSettlementBets.none { it.isTapUncertain && it.roundSignature != bet.roundSignature && it.roundEpochId >= roundEpochCounter }) {
             transitionBetLifecycle(BetLifecycleState.SETTLED)
             transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
         }

@@ -62,6 +62,8 @@ class SignalAndMartingaleReliabilityTest {
         val tapCoordinates = mutableListOf<Pair<Float, Float>>()
         var onTapDispatched: ((Float, Float) -> Unit)? = null
         var failNextGestureTap: Boolean = false
+        var imeOpen: Boolean = false
+        var globalBackCount: Int = 0
 
         override fun currentTimeMs(): Long = clockMs()
 
@@ -81,7 +83,7 @@ class SignalAndMartingaleReliabilityTest {
             }
 
         override fun findFocusedInput(): UiTarget? = focusedTarget
-        override fun hasImeWindow(): Boolean = false
+        override fun hasImeWindow(): Boolean = imeOpen
 
         override fun performNodeClick(nodeId: String): Boolean {
             if (failNextGestureTap) {
@@ -109,7 +111,11 @@ class SignalAndMartingaleReliabilityTest {
             return true
         }
 
-        override fun performGlobalBack(): Boolean = true
+        override fun performGlobalBack(): Boolean {
+            globalBackCount++
+            imeOpen = false
+            return true
+        }
     }
 
     private fun createEnv(
@@ -1113,11 +1119,14 @@ class SignalAndMartingaleReliabilityTest {
             )
         }.apply {
             focusedTarget = stakeTarget
-            onTapDispatched = { _, _ ->
-                // Game immediately enters IN_FLIGHT right after tap
-                currentPhase = GamePhase.IN_FLIGHT
-                ocrSawCashOut = true
-                currentBalance = 4980.0
+            currentStakeText = "20.00"
+            onTapDispatched = { x, _ ->
+                if (x >= 450f) {
+                    // Game immediately enters IN_FLIGHT right after bet tap
+                    currentPhase = GamePhase.IN_FLIGHT
+                    ocrSawCashOut = true
+                    currentBalance = 4980.0
+                }
             }
         }
 
@@ -1150,5 +1159,554 @@ class SignalAndMartingaleReliabilityTest {
         assertTrue("OCR re-check must confirm accepted bet instead of false stageOutInFlight: ${res.reason}", res.confirmed)
         assertTrue(res.placed)
         assertTrue(ocrEnricherCallsWithOcr >= 1)
+    }
+
+    @Test
+    fun `unlimited auto betting continues past 65 qualifying opportunities across StrategyRule and fast BETTING_OPEN transitions`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "10.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.BETTING_OPEN
+        var currentRibbon = listOf(2.50, 3.10)
+        var currentBalance = 50000.0
+        var betAccepted = false
+
+        val platform = ScriptedReliabilityPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                balance = currentBalance,
+                ribbonMultipliers = currentRibbon,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0,
+                stakeField = stakeTarget,
+                betButton = if (betAccepted || currentPhase != GamePhase.BETTING_OPEN) null else betTarget,
+                cancelButton = if (betAccepted && currentPhase == GamePhase.BETTING_OPEN) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapDispatched = { x, _ ->
+                if (x >= 450f) betAccepted = true
+            }
+        }
+        val (db, repo, engine) = createEnv(context, testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 10.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 0,
+                    dailyProfitTarget = 0.0,
+                    dailyLossLimit = 0.0,
+                    bettingMode = BettingMode.USE_STRATEGY_RULES,
+                    continuousRecoveryPinkAbove10x = false
+                ).normalized()
+            )
+            // Disable seeded defaults and add a single legacy StrategyRule that fires every time 1.40x (<2.0x) crashes
+            repo.getRules().forEach { r -> repo.updateRule(r.copy(enabled = false)) }
+            repo.insertRule(
+                com.example.data.model.StrategyRule(
+                    name = "Unlimited Low Trigger",
+                    description = "Bet on every low crash",
+                    type = com.example.data.model.StrategyRuleType.CONSECUTIVE_LOW_MULTIPLIERS,
+                    enabled = true,
+                    thresholdMultiplier = 2.0,
+                    consecutiveCount = 1,
+                    priority = 0
+                )
+            )
+
+            engine.start()
+            runCurrent()
+            awaitEngineBaseline(engine, testScheduler)
+
+            var expectedBets = 0
+            for (i in 1..65) {
+                // Inject repeating qualifying 1.40x crash directly during fast BETTING_OPEN (no IN_FLIGHT/CRASHED frame on even iterations)
+                betAccepted = false
+                currentPhase = if (i % 3 == 0) GamePhase.CRASHED else GamePhase.BETTING_OPEN
+                val prevA = currentRibbon.getOrNull(0) ?: 2.50
+                val prevB = currentRibbon.getOrNull(1) ?: 3.10
+                val prevC = currentRibbon.getOrNull(2) ?: 2.80
+                // Alternate 1.40x & 1.35x so every single round is a new crash delta; after #50 this used to collide on "M-49"!
+                val qualMult = if (i % 2 == 0) 1.40 else 1.35
+                // Every 2nd round wins previous bet cleanly by having a >2.0x intermediate crash, or settle directly via 2.40x then qualMult
+                if (expectedBets > 0) {
+                    currentBalance += 20.0
+                    currentRibbon = listOf(2.40, prevA, prevB)
+                    testScheduler.advanceTimeBy(2_000L)
+                    engine.handleScreenEvent(platform.scanScreen())
+                    testScheduler.advanceUntilIdle()
+                    if (currentPhase == GamePhase.CRASHED) {
+                        currentPhase = GamePhase.BETTING_OPEN
+                        testScheduler.advanceTimeBy(1_500L)
+                        engine.handleScreenEvent(platform.scanScreen())
+                        testScheduler.advanceUntilIdle()
+                    }
+                }
+                val r0 = currentRibbon.getOrNull(0) ?: 2.40
+                val r1 = currentRibbon.getOrNull(1) ?: 2.50
+                currentPhase = GamePhase.BETTING_OPEN
+                currentRibbon = listOf(qualMult, r0, r1)
+                testScheduler.advanceTimeBy(3_000L)
+                engine.handleScreenEvent(platform.scanScreen())
+                testScheduler.advanceUntilIdle()
+
+                expectedBets++
+                assertEquals(
+                    "Qualifying opportunity #$i must place bet #$expectedBets without stalling or M-49 collision",
+                    expectedBets,
+                    platform.tapCoordinates.count { it.first >= 450f }
+                )
+                currentBalance -= 10.0
+                // Fast round returns directly to BETTING_OPEN without IN_FLIGHT/CRASHED on next loop
+                if (prevC < 0.0) break
+            }
+
+            assertTrue("Engine must remain running throughout unlimited opportunities", engine.state.value.isRunning)
+            assertEquals(65, platform.tapCoordinates.count { it.first >= 450f })
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `auto betting recovers cleanly after TAP_UNCERTAIN 12s timeout and stale BETTING_OPEN lock without IN_FLIGHT frames`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "20.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.BETTING_OPEN
+        var currentRibbon = listOf(2.40, 3.10)
+        var currentBalance = 5000.0
+        var betAccepted = false
+        var confirmOnTap = false
+
+        val platform = ScriptedReliabilityPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                balance = currentBalance,
+                ribbonMultipliers = currentRibbon,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0,
+                stakeField = stakeTarget,
+                betButton = if (betAccepted || currentPhase != GamePhase.BETTING_OPEN) null else betTarget,
+                cancelButton = if (betAccepted && currentPhase == GamePhase.BETTING_OPEN) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapDispatched = { x, _ ->
+                if (confirmOnTap && x >= 450f) betAccepted = true
+            }
+        }
+        val (db, repo, engine) = createEnv(context, testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 20.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 0,
+                    bettingMode = BettingMode.BET_EVERY_ROUND,
+                    continuousRecoveryPinkAbove10x = false
+                ).normalized()
+            )
+
+            engine.start()
+            runCurrent()
+            awaitEngineBaseline(engine, testScheduler)
+
+            // 1. First bet dispatches tap -> TAP_UNCERTAIN (confirmOnTap = false)
+            testScheduler.advanceTimeBy(1_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(1, platform.tapCoordinates.count { it.first >= 450f })
+            assertEquals(com.example.data.engine.BetLifecycleState.BET_DISPATCHED, engine.state.value.betLifecycleState)
+
+            // 2. Game never emits IN_FLIGHT/CRASHED or new crash chip; 13s later TAP_UNCERTAIN times out cleanly as NO BET
+            confirmOnTap = true
+            testScheduler.advanceTimeBy(13_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            // Must settle NO BET -> advance epoch -> recover WAITING_FOR_SIGNAL -> immediately place Bet #2!
+            assertEquals(
+                "New opportunity after TAP_UNCERTAIN timeout in BETTING_OPEN must not stay poisoned on old epoch",
+                2,
+                platform.tapCoordinates.count { it.first >= 450f }
+            )
+
+            // 3. Confirmed Bet #2 loses quickly in BETTING_OPEN -> BETTING_OPEN without IN_FLIGHT/CRASHED (cleared by elapsedMs >= 2500L)
+            betAccepted = false
+            currentBalance -= 20.0
+            testScheduler.advanceTimeBy(3_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            currentRibbon = listOf(1.30, 2.40, 3.10)
+            testScheduler.advanceTimeBy(2_500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+
+            assertTrue(
+                "After confirmed bet finishes in fast BETTING_OPEN without IN_FLIGHT, lifecycle must recover and place Bet #3",
+                platform.tapCoordinates.count { it.first >= 450f } >= 3
+            )
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `parseNumericValue parses space, NBSP, narrow-NBSP, and comma thousands separators without merging unrelated numbers`() {
+        assertEquals(1600.0, com.example.service.AccessibilityController.parseNumericValue("1 600.00") ?: 0.0, 0.001)
+        assertEquals(10240.0, com.example.service.AccessibilityController.parseNumericValue("10\u00A0240.00 TZS") ?: 0.0, 0.001)
+        assertEquals(1280000.0, com.example.service.AccessibilityController.parseNumericValue("1\u202F280\u202F000.00") ?: 0.0, 0.001)
+        assertEquals(12800.5, com.example.service.AccessibilityController.parseNumericValue("12,800.50") ?: 0.0, 0.001)
+        assertEquals(20.0, com.example.service.AccessibilityController.parseNumericValue("Bet 20.00 2") ?: 0.0, 0.001)
+    }
+
+    @Test
+    fun `setVerifiedNumericField edits large stakes fast via accessibility path and supports compact whole-number fallback`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "6400.00", isEditable = true, isClickable = true)
+        var currentText = "6400.00"
+        var simulateMaxLength7 = false
+        var focused: UiTarget? = stakeTarget
+        val tapCoordinates = mutableListOf<Pair<Float, Float>>()
+        val setTextAttempts = mutableListOf<String>()
+
+        val platform = object : DriverPlatform {
+            override val ownPackageName = "com.aistudio.betmanager.rtxpvw"
+            override val preferRealTouchGesture = true
+            override fun currentTimeMs(): Long = testScheduler.currentTime
+            override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap = ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = GamePhase.BETTING_OPEN,
+                stakeField = stakeTarget.copy(text = currentText)
+            )
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget = stakeTarget.copy(text = currentText)
+            override fun findFocusedInput(): UiTarget? = focused
+            override fun hasImeWindow(): Boolean = false
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean {
+                setTextAttempts += text
+                if (simulateMaxLength7 && text.length > 7) {
+                    // Simulate <input maxlength="7"> rejecting or leaving old value intact for 8-char "12800.00"
+                    return true
+                }
+                currentText = if (text == "12800.00") "12 800.00" else text
+                focused = stakeTarget.copy(text = currentText)
+                return true
+            }
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+                tapCoordinates += x to y
+                return true
+            }
+            override fun performGlobalBack(): Boolean = true
+        }
+
+        val driver = AutoTouchDriver(platform)
+
+        // 1. Direct formatted big stake read back as "12 800.00" completes quickly with 0 touch taps
+        val start1 = testScheduler.currentTime
+        val res1 = driver.setVerifiedNumericField(
+            fieldBounds = stakeTarget.bounds,
+            initialTarget = stakeTarget,
+            expectedValue = 12800.0,
+            formattedText = "12800.00"
+        )
+        val elapsed1 = testScheduler.currentTime - start1
+        assertTrue("Large stake should succeed via fast accessibility path: ${res1.errorReason}", res1.success)
+        assertEquals(12800.0, res1.readBackValue ?: 0.0, 0.01)
+        assertTrue("Fast path should avoid touching stake field", tapCoordinates.isEmpty())
+        assertTrue("Fast path should complete in <= 100ms, took ${elapsed1}ms", elapsed1 <= 100L)
+
+        // 2. When length-capped input rejects 8-char "12800.00", compact whole fallback "12800" succeeds without slow IME cycle
+        currentText = "6400.00"
+        focused = stakeTarget.copy(text = currentText)
+        simulateMaxLength7 = true
+        setTextAttempts.clear()
+        val start2 = testScheduler.currentTime
+        val res2 = driver.setVerifiedNumericField(
+            fieldBounds = stakeTarget.bounds,
+            initialTarget = stakeTarget.copy(text = currentText),
+            expectedValue = 12800.0,
+            formattedText = "12800.00"
+        )
+        val elapsed2 = testScheduler.currentTime - start2
+        assertTrue("Compact fallback '12800' should succeed: ${res2.errorReason}", res2.success)
+        assertEquals(listOf("12800.00", "12800"), setTextAttempts)
+        assertTrue("Compact fallback should also avoid slow touch tap when node accepts ACTION_SET_TEXT", tapCoordinates.isEmpty())
+        assertTrue("Compact fallback should finish in <= 250ms, took ${elapsed2}ms", elapsed2 <= 250L)
+    }
+
+    @Test
+    fun `setVerifiedNumericField falls back to physical touch when WebView ignores direct setText`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "5120.00", isEditable = true, isClickable = true)
+        var currentText = "5120.00"
+        var pageActivatedByTap = false
+        var focused: UiTarget? = null
+        val tapCoordinates = mutableListOf<Pair<Float, Float>>()
+
+        val platform = object : DriverPlatform {
+            override val ownPackageName = "com.aistudio.betmanager.rtxpvw"
+            override val preferRealTouchGesture = true
+            override fun currentTimeMs(): Long = testScheduler.currentTime
+            override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap = ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = GamePhase.BETTING_OPEN,
+                stakeField = stakeTarget.copy(text = currentText)
+            )
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget = stakeTarget.copy(text = currentText)
+            override fun findFocusedInput(): UiTarget? = focused
+            override fun hasImeWindow(): Boolean = false
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean {
+                if (!pageActivatedByTap) return false
+                currentText = text
+                focused = stakeTarget.copy(text = text)
+                return true
+            }
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+                tapCoordinates += x to y
+                pageActivatedByTap = true
+                focused = stakeTarget.copy(text = currentText)
+                return true
+            }
+            override fun performGlobalBack(): Boolean = true
+        }
+
+        val driver = AutoTouchDriver(platform)
+        val res = driver.setVerifiedNumericField(
+            fieldBounds = stakeTarget.bounds,
+            initialTarget = stakeTarget,
+            expectedValue = 10240.0,
+            formattedText = "10240.00"
+        )
+        assertTrue("WebView touch fallback must succeed after tap activation", res.success)
+        assertEquals(10240.0, res.readBackValue ?: 0.0, 0.01)
+        assertEquals(1, tapCoordinates.size)
+    }
+
+    @Test
+    fun `BetSequence edits large 10240 stake rapidly and confirms bet well under budget`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "5120.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+        var betAccepted = false
+
+        val platform = ScriptedReliabilityPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = GamePhase.BETTING_OPEN,
+                balance = 50000.0,
+                stakeField = stakeTarget,
+                betButton = if (betAccepted) null else betTarget,
+                cancelButton = if (betAccepted) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            currentStakeText = "5120.00"
+            onTapDispatched = { x, _ ->
+                if (x >= 450f) {
+                    betAccepted = true
+                }
+            }
+        }
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val driver = AutoTouchDriver(platform)
+        val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+        val seq = com.example.data.engine.BetSequence(driver, scheduler, timeProvider = { testScheduler.currentTime })
+
+        val startMs = testScheduler.currentTime
+        val res = seq.execute(
+            config = StrategyConfig(baseStake = 10240.0).normalized(),
+            stake = 10240.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = com.example.data.engine.StrategyDecision(true, "Test", "ok")
+        )
+        val elapsedMs = testScheduler.currentTime - startMs
+
+        assertTrue("Large 10240.00 bet must confirm cleanly: ${res.reason}", res.confirmed)
+        assertEquals(listOf("10240.00"), platform.setTextHistory)
+        assertEquals("Only Bet button should be physically tapped", 1, platform.tapCoordinates.size)
+        assertTrue("Entire pre-tap + confirm flow should finish fast (< 500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+    }
+
+    @Test
+    fun `proactive pre-edit updates box on idle and post-loss CRASHED skips locked in-flight and taps bet without re-editing`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "10.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.BETTING_OPEN
+        var currentRibbon = listOf(2.60, 3.10)
+        var currentBalance = 5000.0
+        var betAccepted = false
+
+        lateinit var platform: ScriptedReliabilityPlatform
+        platform = ScriptedReliabilityPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                ribbonMultipliers = currentRibbon,
+                balance = currentBalance,
+                stakeField = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text),
+                betButton = if (betAccepted || currentPhase != GamePhase.BETTING_OPEN) null else betTarget,
+                cancelButton = if (betAccepted) cancelTarget else null,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            currentStakeText = "10.00"
+            onTapDispatched = { x, _ -> if (x >= 450f) betAccepted = true }
+        }
+
+        val (db, repo, engine) = createEnv(context, testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 50.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 5,
+                    bettingMode = BettingMode.USE_STRATEGY_RULES
+                ).normalized()
+            )
+            repo.saveCustomStrategy(
+                CustomPatternStrategy(
+                    name = "Two Blues",
+                    isEnabled = true,
+                    strategyGroup = StrategyGroup.COLOR_SEQUENCE,
+                    strategyMode = StrategyMode.STRATEGY_C_COLOR_PATTERNS,
+                    colorMatchDirection = ColorMatchDirection.HORIZONTAL,
+                    colorSequenceCsv = "Blue,Blue"
+                )
+            )
+
+            engine.start()
+            runCurrent()
+            awaitEngineBaseline(engine, testScheduler)
+
+            // 1) Idle BETTING_OPEN (no signal): box immediately pre-edited to 50.00 with zero Bet taps!
+            testScheduler.advanceTimeBy(1_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals("50.00", platform.currentStakeText)
+            assertTrue("Must not tap Bet when no signal", platform.tapCoordinates.isEmpty())
+
+            // 2) Signal completes (2 Blues) -> taps Bet cleanly WITHOUT re-editing 50.00!
+            testScheduler.advanceTimeBy(2_000L)
+            currentRibbon = listOf(1.40, 2.60, 3.10)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertTrue(platform.tapCoordinates.isEmpty())
+
+            val editsBeforeSignalBet = platform.setTextHistory.size
+            testScheduler.advanceTimeBy(2_000L)
+            currentRibbon = listOf(1.50, 1.40, 2.60)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(1, platform.tapCoordinates.size)
+            assertEquals("Pre-edited stake must skip re-edit on Bet trigger", editsBeforeSignalBet, platform.setTextHistory.size)
+            assertTrue(engine.hasActiveBetLock())
+
+            // 3) Locked IN_FLIGHT -> MUST NOT touch or pre-edit stake box!
+            currentPhase = GamePhase.IN_FLIGHT
+            currentBalance = 4950.0
+            testScheduler.advanceTimeBy(1_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(editsBeforeSignalBet, platform.setTextHistory.size)
+
+            // 4) Loss settles on CRASHED -> stake doubles to 100.00 AND immediately pre-edits box during CRASHED!
+            betAccepted = false
+            currentPhase = GamePhase.CRASHED
+            currentRibbon = listOf(1.25, 1.50, 1.40)
+            testScheduler.advanceTimeBy(3_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(100.0, engine.state.value.currentStake, 0.01)
+            assertEquals("100.00", platform.currentStakeText)
+            assertEquals(1, platform.tapCoordinates.size)
+
+            // 5) Next signal (1.30x) -> instant Bet tap with zero re-edit!
+            val editsAfterLossPreEdit = platform.setTextHistory.size
+            currentPhase = GamePhase.BETTING_OPEN
+            currentRibbon = listOf(1.30, 1.25, 1.50)
+            testScheduler.advanceTimeBy(2_000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(2, platform.tapCoordinates.size)
+            assertEquals("Second bet must press Bet without re-editing 100.00", editsAfterLossPreEdit, platform.setTextHistory.size)
+            assertEquals(0, platform.globalBackCount)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `BetSequence never calls performGlobalBack on pre-check abort or pre-edited bet`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "250.00", isEditable = true, isClickable = true)
+        val disabledBet = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isEnabled = false, isClickable = true)
+        val platform = ScriptedReliabilityPlatform(clockMs = { testScheduler.currentTime }) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = GamePhase.BETTING_OPEN,
+                balance = 5000.0,
+                stakeField = stakeTarget,
+                betButton = disabledBet
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            currentStakeText = "250.00"
+        }
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val driver = AutoTouchDriver(platform)
+        val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+        val seq = com.example.data.engine.BetSequence(driver, scheduler, timeProvider = { testScheduler.currentTime })
+
+        val abortRes = seq.execute(
+            config = StrategyConfig(baseStake = 250.0).normalized(),
+            stake = 250.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = com.example.data.engine.StrategyDecision(true, "Test", "ok")
+        )
+        assertFalse(abortRes.confirmed)
+        assertEquals("Abort without touch-opened IME must NEVER press system Back", 0, platform.globalBackCount)
     }
 }

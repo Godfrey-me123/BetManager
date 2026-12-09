@@ -505,33 +505,37 @@ class ContinuousRecoveryVerificationTest {
             suspend fun pushRibbon(ribbon: List<Double>) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+                val liveStakeTarget = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, liveStakeTarget, betTarget))
                 testScheduler.advanceUntilIdle()
             }
             engine.start()
             runCurrent()
             awaitEngineReady(engine, 1000.0, testScheduler)
 
-            // Baseline already captured by START_S1 (or verify no bet placed on baseline)
-            assertTrue(platform.setTextHistory.isEmpty())
+            // Baseline already captured by START_S1 -> no bet placed on baseline
+            assertTrue(platform.gestureTaps.isEmpty())
 
             // Initial Pink signal 12.50x -> places 1000
             pushRibbon(listOf(12.50, 1.50, 1.80))
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(listOf("1000.00"), platform.setTextHistory)
 
-            // Loss at 1.20x (Blue) -> stake advances to 2000, NO continuous takeover, NO bet on Blue round
+            // Loss at 1.20x (Blue) -> stake advances and pre-edits to 2000, NO continuous takeover, NO bet on Blue round
             pushRibbon(listOf(1.20, 12.50, 1.50))
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
             assertFalse(engine.state.value.isContinuousRecoveryActive)
             assertNull(engine.state.value.continuousRecoveryStrategyId)
-            assertEquals(listOf("1000.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals("2000.00", platform.currentStakeText)
 
-            // Another Blue crash 1.40x -> STILL waits for Pink signal
+            // Another Blue crash 1.40x -> STILL waits for Pink signal without tapping Bet
             pushRibbon(listOf(1.40, 1.20, 12.50))
-            assertEquals(listOf("1000.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
 
-            // Fresh Pink signal 11.00x -> places 2000
+            // Fresh Pink signal 11.00x -> places pre-edited 2000 immediately
             pushRibbon(listOf(11.00, 1.40, 1.20))
+            assertEquals(2, platform.gestureTaps.size)
             assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
 
             engine.stopForExit()
@@ -577,46 +581,53 @@ class ContinuousRecoveryVerificationTest {
             suspend fun pushRibbon(ribbon: List<Double>) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+                val liveStakeTarget = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, liveStakeTarget, betTarget))
                 testScheduler.advanceUntilIdle()
             }
             engine.start()
             runCurrent()
             awaitEngineReady(engine, 1000.0, testScheduler)
 
-            // 1. Non-Pink crash -> MUST wait for initial Pink signal
+            // 1. Non-Pink crash -> MUST wait for initial Pink signal (only proactive pre-edit runs, zero Bet taps)
             pushRibbon(listOf(1.70, 1.50, 1.80))
-            assertTrue("Initial bet must wait for Pink signal", platform.setTextHistory.isEmpty())
+            assertTrue("Initial bet must wait for Pink signal", platform.gestureTaps.isEmpty())
+            assertEquals("1000.00", platform.currentStakeText)
             assertFalse(engine.state.value.isContinuousRecoveryActive)
 
-            // 2. Initial Pink signal 12.50x -> places 1000
+            // 2. Initial Pink signal 12.50x -> places pre-edited 1000
             pushRibbon(listOf(12.50, 1.70, 1.50))
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(listOf("1000.00"), platform.setTextHistory)
             assertFalse("Before loss settlement, continuous recovery is not active yet", engine.state.value.isContinuousRecoveryActive)
 
-            // 3. Confirmed LOSS at 1.20x (Blue) -> activates Pink continuous recovery & doubles stake to 2000,
+            // 3. Confirmed LOSS at 1.20x (Blue) -> activates Pink continuous recovery & pre-edits stake to 2000,
             // MUST wait for qualifying Pink signal before placing next bet (no forced bet on Blue).
             pushRibbon(listOf(1.20, 12.50, 1.70))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(ContinuousRecoveryStrategyId.PINK_STRATEGY, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
-            assertEquals("Must not force a bet without a qualifying Pink signal", listOf("1000.00"), platform.setTextHistory)
+            assertEquals("Must not force a bet without a qualifying Pink signal", 1, platform.gestureTaps.size)
+            assertEquals("2000.00", platform.currentStakeText)
 
-            // 4. Fresh Pink signal 13.40x arrives -> places 2000 recovery bet
+            // 4. Fresh Pink signal 13.40x arrives -> places pre-edited 2000 recovery bet
             pushRibbon(listOf(13.40, 1.20, 12.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
+            assertEquals(2, platform.gestureTaps.size)
             assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
 
-            // 5. Confirmed LOSS at 1.60x (Blue) -> doubles to 4000 and holds without betting on Blue
+            // 5. Confirmed LOSS at 1.60x (Blue) -> doubles & pre-edits to 4000 and holds without betting on Blue
             pushRibbon(listOf(1.60, 13.40, 1.20))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(4000.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
-            assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
+            assertEquals(2, platform.gestureTaps.size)
+            assertEquals("4000.00", platform.currentStakeText)
 
-            // 6. Fresh Pink signal 11.50x arrives -> places 4000 recovery bet
+            // 6. Fresh Pink signal 11.50x arrives -> places pre-edited 4000 recovery bet
             pushRibbon(listOf(11.50, 1.60, 13.40))
+            assertEquals(3, platform.gestureTaps.size)
             assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
 
             // 7. Confirmed WIN at 2.50x (Purple) -> resets to 1000, clears continuous recovery, does NOT bet on Purple!
@@ -625,11 +636,12 @@ class ContinuousRecoveryVerificationTest {
             assertNull(engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
-            assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
+            assertEquals(3, platform.gestureTaps.size)
+            assertEquals("1000.00", platform.currentStakeText)
 
             // 8. Subsequent Blue crash 1.30x -> signal-based again, so no bet until next Pink signal
             pushRibbon(listOf(1.30, 2.50, 11.50))
-            assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
+            assertEquals(3, platform.gestureTaps.size)
 
             engine.stopForExit()
             runCurrent()
@@ -675,7 +687,8 @@ class ContinuousRecoveryVerificationTest {
             suspend fun pushRibbon(ribbon: List<Double>) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+                val liveStakeTarget = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, GamePhase.BETTING_OPEN, liveStakeTarget, betTarget))
                 testScheduler.advanceUntilIdle()
             }
             engine.start()
@@ -684,17 +697,20 @@ class ContinuousRecoveryVerificationTest {
 
             // Above 10x signal (11.20x) -> places 1000
             pushRibbon(listOf(11.20, 1.50, 2.10))
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(listOf("1000.00"), platform.setTextHistory)
 
-            // Loss at 1.15x -> ADD progression -> 1500 under bet_after_above_10x continuous recovery, waiting for fresh signal
+            // Loss at 1.15x -> ADD progression -> pre-edits 1500 under bet_after_above_10x continuous recovery, waiting for fresh signal
             pushRibbon(listOf(1.15, 11.20, 1.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(ContinuousRecoveryStrategyId.BET_AFTER_ABOVE_10X, engine.state.value.continuousRecoveryStrategyId)
             assertEquals(1500.0, engine.state.value.currentStake, 0.01)
-            assertEquals(listOf("1000.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals("1500.00", platform.currentStakeText)
 
-            // Fresh Above 10x signal (12.60x) -> places 1500 recovery bet
+            // Fresh Above 10x signal (12.60x) -> places pre-edited 1500 recovery bet
             pushRibbon(listOf(12.60, 1.15, 11.20))
+            assertEquals(2, platform.gestureTaps.size)
             assertEquals(listOf("1000.00", "1500.00"), platform.setTextHistory)
 
             // Win at 2.40x -> resets to 1000 and clears continuous recovery

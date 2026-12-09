@@ -45,7 +45,8 @@ data class FieldEntryResult(
     val success: Boolean,
     val readBackText: String = "",
     val readBackValue: Double? = null,
-    val errorReason: String? = null
+    val errorReason: String? = null,
+    val usedTouchTap: Boolean = false
 )
 
 /**
@@ -142,11 +143,17 @@ class AndroidAccessibilityPlatform(
         nodeRegistry.clear()
         val captured = mutableListOf<ScannedNode>()
         var detectedPkg = ""
+        var fallbackLauncherPkg = ""
         var order = 0
 
         for (root in roots) {
             val pkg = root.packageName?.toString().orEmpty()
-            if (AccessibilityController.isIgnoredSystemPackage(pkg, ownPackageName)) continue
+            if (AccessibilityController.isIgnoredSystemPackage(pkg, ownPackageName)) {
+                if (fallbackLauncherPkg.isBlank() && AccessibilityController.isLauncherPackage(pkg)) {
+                    fallbackLauncherPkg = pkg
+                }
+                continue
+            }
             if (detectedPkg.isBlank()) detectedPkg = pkg
 
             val queue = ArrayDeque<Pair<AccessibilityNodeInfo, String?>>()
@@ -179,7 +186,7 @@ class AndroidAccessibilityPlatform(
                 }
             }
         }
-        return Triple(detectedPkg, captured, hasIme)
+        return Triple(detectedPkg.ifBlank { fallbackLauncherPkg }, captured, hasIme)
     }
 
     override fun findNode(query: String, editableOnly: Boolean): UiTarget? {
@@ -277,11 +284,14 @@ class AndroidAccessibilityPlatform(
 
     private fun isVisibleImeWindow(window: AccessibilityWindowInfo): Boolean {
         if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return false
+        val root = runCatching { window.root }.getOrNull() ?: return false
+        if (!root.isVisibleToUser) return false
         val bounds = Rect().also { window.getBoundsInScreen(it) }
         if (bounds.isEmpty) return false
         val displayHeight = runCatching { service.resources.displayMetrics.heightPixels }.getOrDefault(1920)
-        val minHeight = maxOf(150, (displayHeight * 0.12f).toInt())
-        return bounds.width() >= 200 && bounds.height() >= minHeight
+        val minHeight = maxOf(260, (displayHeight * 0.22f).toInt())
+        val minBottom = (displayHeight * 0.72f).toInt()
+        return bounds.width() >= 200 && bounds.height() >= minHeight && bounds.bottom >= minBottom
     }
 
     override fun performNodeClick(nodeId: String): Boolean {
@@ -351,8 +361,12 @@ class AndroidAccessibilityPlatform(
             }
         }
 
-    override fun performGlobalBack(): Boolean =
-        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+    override fun performGlobalBack(): Boolean {
+        // Never dispatch Android Back unless an actual bottom-anchored keyboard window is still open;
+        // otherwise Chrome/the game treats Back as navigating out of the game.
+        if (!hasImeWindow()) return false
+        return service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+    }
 
     override fun openUrlInPackage(url: String, packageName: String): Boolean {
         val trimmed = url.trim()
@@ -605,6 +619,26 @@ class AutoTouchDriver(
      * d. Poll read-back up to 5 times, 100ms apart. Accept when |value - expected| <= tolerance.
      * e. If still wrong after 600ms: one retry of a–d. Then stop with "stake could not be set (field shows X)".
      */
+    private fun isFocusMatchingField(
+        focused: UiTarget?,
+        fieldBounds: RectBounds,
+        referenceBounds: RectBounds,
+        imeVisibleNow: Boolean
+    ): Boolean {
+        if (focused == null) return false
+        val horizOverlap = (minOf(focused.bounds.right, referenceBounds.right) -
+            maxOf(focused.bounds.left, referenceBounds.left)).coerceAtLeast(0)
+        return focused.bounds.overlaps(fieldBounds) ||
+            focused.bounds.overlaps(referenceBounds) || (
+            focused.isEditable &&
+                !focused.viewId.lowercase().contains("cash") &&
+                !focused.viewId.lowercase().contains("auto") &&
+                horizOverlap >= minOf(referenceBounds.width, focused.bounds.width) / 2 &&
+                (abs(focused.bounds.centerY - referenceBounds.centerY) <= 450f ||
+                    (imeVisibleNow && focused.bounds.bottom <= fieldBounds.bottom + 80))
+            )
+    }
+
     suspend fun setVerifiedNumericField(
         fieldBounds: RectBounds,
         initialTarget: UiTarget,
@@ -612,46 +646,110 @@ class AutoTouchDriver(
         formattedText: String,
         tolerance: Double = 0.05,
         fieldLabel: String = "stake",
-        preferredBetPanelBounds: RectBounds? = null
+        preferredBetPanelBounds: RectBounds? = null,
+        fastOnly: Boolean = false
     ): FieldEntryResult {
         var lastShownText = initialTarget.primaryText()
+        val compactWholeText = if (expectedValue % 1.0 == 0.0 && formattedText.contains('.')) {
+            expectedValue.toLong().toString()
+        } else {
+            null
+        }
 
+        // Fast Accessibility-first path: avoid physical touch tap & soft-keyboard popup when node accepts focus/ACTION_SET_TEXT directly.
+        if (initialTarget.isEditable && initialTarget.nodeId.isNotBlank()) {
+            var focused = platform.findFocusedInput()
+            if (!isFocusMatchingField(focused, fieldBounds, fieldBounds, platform.hasImeWindow())) {
+                if (platform.performFocus(initialTarget.nodeId)) {
+                    delay(15L)
+                    focused = platform.findFocusedInput()
+                }
+            }
+            val fastMatches = isFocusMatchingField(focused, fieldBounds, fieldBounds, platform.hasImeWindow())
+            val fastTargetId = when {
+                fastMatches && focused?.nodeId?.isNotBlank() == true -> focused.nodeId
+                focused == null -> initialTarget.nodeId
+                else -> null
+            }
+            if (fastTargetId != null && platform.performSetText(fastTargetId, formattedText)) {
+                for (fastWait in longArrayOf(20L, 45L, 70L)) {
+                    delay(fastWait)
+                    val curFocused = platform.findFocusedInput()
+                    var textNow = curFocused?.primaryText().orEmpty()
+                    var parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
+                    if ((parsed == null || abs(parsed - expectedValue) > tolerance) && fastWait >= 45L) {
+                        val scannedText = findNodeMatchingBounds(fieldBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
+                        if (scannedText.isNotBlank()) {
+                            textNow = scannedText
+                            parsed = AccessibilityController.parseNumericValue(scannedText)
+                        }
+                    }
+                    if (textNow.isNotBlank()) lastShownText = textNow
+                    if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
+                        return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = false)
+                    }
+                }
+                if (compactWholeText != null && platform.performSetText(fastTargetId, compactWholeText)) {
+                    for (compactWait in longArrayOf(25L, 50L)) {
+                        delay(compactWait)
+                        val curFocused = platform.findFocusedInput()
+                        var textNow = curFocused?.primaryText().orEmpty()
+                        var parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
+                        if ((parsed == null || abs(parsed - expectedValue) > tolerance) && compactWait >= 50L) {
+                            val scannedText = findNodeMatchingBounds(fieldBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
+                            if (scannedText.isNotBlank()) {
+                                textNow = scannedText
+                                parsed = AccessibilityController.parseNumericValue(scannedText)
+                            }
+                        }
+                        if (textNow.isNotBlank()) lastShownText = textNow
+                        if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
+                            return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (fastOnly) {
+            val parsedNow = AccessibilityController.parseNumericValue(lastShownText)
+            return FieldEntryResult(
+                success = false,
+                readBackText = lastShownText,
+                readBackValue = parsedNow,
+                errorReason = "$fieldLabel fast pre-edit skipped/unverified (field shows $lastShownText)",
+                usedTouchTap = false
+            )
+        }
+
+        // Touch-focused fallback path (needed when WebView requires a real touch tap to activate JS <input>)
         for (attempt in 1..2) {
             val clickRes = clickTarget(initialTarget, allowDebounceSkip = false, debounceGroup = "field")
             if (!clickRes.isProceedable) {
-                return FieldEntryResult(false, lastShownText, null, clickRes.reason)
+                return FieldEntryResult(false, lastShownText, null, clickRes.reason, usedTouchTap = true)
             }
-            delay(85L)
+            delay(35L)
 
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(75L)
+                delay(35L)
                 focused = platform.findFocusedInput()
             }
-            val freshStakeTarget = platform.scanScreenWithPanel(preferredBetPanelBounds).stakeField
+            var freshStakeTarget: UiTarget? = null
+            if (focused == null || !isFocusMatchingField(focused, fieldBounds, fieldBounds, platform.hasImeWindow())) {
+                freshStakeTarget = platform.scanScreenWithPanel(preferredBetPanelBounds).stakeField
+            }
             if (focused == null) {
                 val fallbackNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() } ?: initialTarget.nodeId
                 if (fallbackNodeId.isNotBlank()) {
                     platform.performFocus(fallbackNodeId)
-                    delay(45L)
+                    delay(25L)
                     focused = platform.findFocusedInput()
                 }
             }
             val referenceBounds = freshStakeTarget?.bounds ?: fieldBounds
-            val horizOverlap = (minOf(focused?.bounds?.right ?: 0, referenceBounds.right) -
-                maxOf(focused?.bounds?.left ?: 0, referenceBounds.left)).coerceAtLeast(0)
             val imeVisibleNow = platform.hasImeWindow()
-            val focusMatchesField = focused != null && (
-                focused.bounds.overlaps(fieldBounds) ||
-                    focused.bounds.overlaps(referenceBounds) || (
-                    focused.isEditable &&
-                        !focused.viewId.lowercase().contains("cash") &&
-                        !focused.viewId.lowercase().contains("auto") &&
-                        horizOverlap >= minOf(referenceBounds.width, focused.bounds.width) / 2 &&
-                        (abs(focused.bounds.centerY - referenceBounds.centerY) <= 450f ||
-                            (imeVisibleNow && focused.bounds.bottom <= fieldBounds.bottom + 80))
-                    )
-                )
+            val focusMatchesField = isFocusMatchingField(focused, fieldBounds, referenceBounds, imeVisibleNow)
             val entryTarget = when {
                 focusMatchesField && focused != null -> focused
                 focused == null && freshStakeTarget?.isEditable == true -> freshStakeTarget
@@ -662,13 +760,18 @@ class AutoTouchDriver(
                 if (attempt == 2) {
                     return FieldEntryResult(false, lastShownText, null, "wrong field focused")
                 }
-                delay(250L)
+                delay(50L)
                 continue
             }
 
-            if (!platform.performSetText(entryTarget.nodeId, formattedText)) {
-                val retryNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() && it != entryTarget.nodeId }
-                if (retryNodeId == null || !platform.performSetText(retryNodeId, formattedText)) {
+            var activeNodeId = entryTarget.nodeId
+            val textToTry = if (attempt == 2 && compactWholeText != null) compactWholeText else formattedText
+            if (!platform.performSetText(activeNodeId, textToTry)) {
+                if (freshStakeTarget == null) {
+                    freshStakeTarget = platform.scanScreenWithPanel(preferredBetPanelBounds).stakeField
+                }
+                val retryNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() && it != activeNodeId }
+                if (retryNodeId == null || !platform.performSetText(retryNodeId, textToTry)) {
                     if (attempt == 2) {
                         return FieldEntryResult(
                             false,
@@ -677,13 +780,14 @@ class AutoTouchDriver(
                             "$fieldLabel could not be set (field shows $lastShownText)"
                         )
                     }
-                    delay(250L)
+                    delay(50L)
                     continue
                 }
+                activeNodeId = retryNodeId
             }
 
-            for (poll in 1..5) {
-                delay(55L)
+            for (pollWait in longArrayOf(20L, 35L, 50L, 65L)) {
+                delay(pollWait)
                 val currentFocused = platform.findFocusedInput()
                 val textNow = currentFocused?.primaryText().orEmpty().ifBlank {
                     findNodeMatchingBounds(referenceBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
@@ -693,12 +797,29 @@ class AutoTouchDriver(
                 }
                 val parsed = AccessibilityController.parseNumericValue(lastShownText)
                 if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
-                    return FieldEntryResult(true, lastShownText, parsed)
+                    return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = true)
+                }
+            }
+
+            if (attempt == 1 && compactWholeText != null && platform.performSetText(activeNodeId, compactWholeText)) {
+                for (compactWait in longArrayOf(25L, 50L)) {
+                    delay(compactWait)
+                    val currentFocused = platform.findFocusedInput()
+                    val textNow = currentFocused?.primaryText().orEmpty().ifBlank {
+                        findNodeMatchingBounds(referenceBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
+                    }
+                    if (textNow.isNotBlank()) {
+                        lastShownText = textNow
+                    }
+                    val parsed = AccessibilityController.parseNumericValue(lastShownText)
+                    if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
+                        return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = true)
+                    }
                 }
             }
 
             if (attempt == 1) {
-                delay(250L)
+                delay(50L)
             }
         }
 
@@ -707,7 +828,8 @@ class AutoTouchDriver(
             success = false,
             readBackText = lastShownText,
             readBackValue = finalParsed,
-            errorReason = "$fieldLabel could not be set (field shows $lastShownText)"
+            errorReason = "$fieldLabel could not be set (field shows $lastShownText)",
+            usedTouchTap = true
         )
     }
 
@@ -785,9 +907,9 @@ class AutoTouchDriver(
         if (imeInitiallyOpen) {
             platform.performGlobalBack()
             imeDismissAttempts++
-            delay(maxOf(settleIntervalMs, 150L))
+            delay(maxOf(settleIntervalMs, 110L))
         }
-        val effectivePollDelayMs = if (imeInitiallyOpen) settleIntervalMs else minOf(settleIntervalMs, 55L)
+        val effectivePollDelayMs = if (imeInitiallyOpen) settleIntervalMs else minOf(settleIntervalMs, 50L)
 
         val deadline = platform.currentTimeMs() + timeoutMs
         var previousBetBounds: RectBounds? = null
@@ -827,6 +949,9 @@ class AutoTouchDriver(
 
             if (currentBetOrCalibrated != null) {
                 lastValidPostDismissScan = scan
+                if (!imeInitiallyOpen && imeDismissAttempts == 0) {
+                    return LayoutSettleResult(scan = scan)
+                }
                 val betSettled = previousBetBounds != null && boundsWithinTolerance(currentBetOrCalibrated, previousBetBounds, 16)
                 val stakeSettled = if (liveBetBounds != null) {
                     true

@@ -231,10 +231,8 @@ class BetSequence(
             }
         }
 
-        // 4. Set stake with AutoTouchDriver (skip typing if game field already shows target stake within tolerance)
+        // 4. Instant Bet fast-path when stake was already pre-edited & no keyboard is open; otherwise set & verify stake now.
         val formattedStake = StakeCalculator.formatStake(stake)
-        val existingStakeVal = AccessibilityController.parseNumericValue(initialStakeField.primaryText())
-        val stakeAlreadyMatches = existingStakeVal != null && abs(existingStakeVal - stake) <= config.stakeTolerance
 
         if (budgetExpired()) {
             return abort(stake, "Bet window budget expired before stake entry", LogCategory.SKIP, initialStakeField.primaryText())
@@ -243,78 +241,70 @@ class BetSequence(
         val freshStakeReadBack: String
         val freshBetButton: com.example.service.UiTarget
         val usingHandIndex: Int
+        var touchTapUsedForStake = false
 
-        val latestFastField = latestScanForIme.stakeField
-        val latestFastVal = latestFastField?.let { AccessibilityController.parseNumericValue(it.primaryText()) }
-        val latestStakeStillMatches = latestFastVal != null && abs(latestFastVal - stake) <= config.stakeTolerance
+        val preBetStakeField = latestScanForIme.stakeField ?: initialStakeField
+        val preBetBetBtn = latestScanForIme.betButton ?: buildCalibratedBetTarget(latestScanForIme) ?: initialBetButton
+        val preEditedValue = AccessibilityController.parseNumericValue(preBetStakeField.primaryText())
+        val stakeAlreadySynced = preEditedValue != null &&
+            abs(preEditedValue - stake) <= config.stakeTolerance
+        val imeOpenBeforeBet = driver.hasImeWindow()
 
-        if (stakeAlreadyMatches && latestStakeStillMatches && !latestScanForIme.hasImeWindow && !driver.hasImeWindow()) {
-            if (latestScanForIme.phase != GamePhase.BETTING_OPEN) {
-                return abort(stake, "Phase closed before Bet tap (${latestScanForIme.phase.name})", LogCategory.SKIP, latestFastField?.primaryText().orEmpty())
-            }
-            val fastBtn = latestScanForIme.betButton
-                ?: buildCalibratedBetTarget(latestScanForIme)
-                ?: initialBetButton
-            if (!fastBtn.isEnabled || !fastBtn.isVisible) {
-                return abort(stake, "Bet button disabled or hidden before tap", LogCategory.SKIP, latestFastField?.primaryText().orEmpty())
-            }
-            onLog(
-                LogCategory.STAKE,
-                "Stake already $formattedStake",
-                "Field shows '${latestFastField?.primaryText()}' — skipping stake edit"
-            )
-            freshStakeReadBack = latestFastField?.primaryText().orEmpty()
-            freshBetButton = fastBtn
+        if (stakeAlreadySynced &&
+            !imeOpenBeforeBet &&
+            latestScanForIme.phase == GamePhase.BETTING_OPEN &&
+            preBetBetBtn.isEnabled &&
+            preBetBetBtn.isVisible
+        ) {
+            onLog(LogCategory.STAKE, "Stake already synced at $formattedStake", "Skipping re-edit for instant Bet tap")
+            freshStakeReadBack = preBetStakeField.primaryText()
+            freshBetButton = preBetBetBtn
             usingHandIndex = latestScanForIme.usingHandIndex
         } else {
-            val stakeReadText: String
-            if (stakeAlreadyMatches) {
-                onLog(
-                    LogCategory.STAKE,
-                    "Stake already $formattedStake (closing IME)",
-                    "Field shows '${initialStakeField.primaryText()}' — dismissing keyboard before tap"
-                )
-                stakeReadText = initialStakeField.primaryText()
+            val stakeReadText = if (stakeAlreadySynced) {
+                preBetStakeField.primaryText()
             } else {
-                onLog(LogCategory.STAKE, "Setting stake $formattedStake", "Target bounds ${initialStakeField.bounds}")
-
+                onLog(LogCategory.STAKE, "Setting stake $formattedStake", "Target bounds ${preBetStakeField.bounds}")
                 val stakeEntry = driver.setVerifiedNumericField(
-                    fieldBounds = initialStakeField.bounds,
-                    initialTarget = initialStakeField,
+                    fieldBounds = preBetStakeField.bounds,
+                    initialTarget = preBetStakeField,
                     expectedValue = stake,
                     formattedText = formattedStake,
                     tolerance = config.stakeTolerance,
                     fieldLabel = "stake",
                     preferredBetPanelBounds = preferredBetBounds
                 )
+                touchTapUsedForStake = stakeEntry.usedTouchTap
                 if (!stakeEntry.success) {
                     return abort(
                         stake,
                         stakeEntry.errorReason ?: "stake could not be set (field shows ${stakeEntry.readBackText})",
                         LogCategory.ERROR,
-                        stakeReadBack = stakeEntry.readBackText
+                        stakeReadBack = stakeEntry.readBackText,
+                        dismissImeIfOpened = touchTapUsedForStake
                     )
                 }
-                stakeReadText = stakeEntry.readBackText
+                stakeEntry.readBackText
             }
 
             if (budgetExpired()) {
-                return abort(stake, "Bet window budget expired before layout settle", LogCategory.SKIP, stakeReadText)
+                return abort(stake, "Bet window budget expired before layout settle", LogCategory.SKIP, stakeReadText, dismissImeIfOpened = touchTapUsedForStake)
             }
 
             // 5. Close keyboard if present, verify IME closed, settle layout, re-find Bet & verify stake
             val hasIme = driver.hasImeWindow()
             val remainingPreTapMs = (BUDGET_MS - (timeProvider() - startMs)).coerceAtLeast(120L)
             val settleResult = driver.closeKeyboardAndWaitLayoutSettleDetailed(
-                settleIntervalMs = if (hasIme) 100L else 55L,
-                timeoutMs = minOf(if (hasIme) 1500L else 800L, remainingPreTapMs),
+                settleIntervalMs = if (hasIme) 90L else 0L,
+                timeoutMs = minOf(if (hasIme) 1200L else 500L, remainingPreTapMs),
                 preferredBetPanelBounds = preferredBetBounds
             )
             val settledScan = settleResult.scan ?: return abort(
                 stake,
                 settleResult.failureReason ?: "Layout did not settle after keyboard close",
                 LogCategory.ERROR,
-                stakeReadText
+                stakeReadText,
+                dismissImeIfOpened = touchTapUsedForStake
             )
 
             if (settledScan.phase != GamePhase.BETTING_OPEN) {
@@ -322,31 +312,33 @@ class BetSequence(
                     stake,
                     "Phase closed before Bet tap (${settledScan.phase.name})",
                     LogCategory.SKIP,
-                    stakeReadText
+                    stakeReadText,
+                    dismissImeIfOpened = touchTapUsedForStake
                 )
             }
 
             val freshStakeField = settledScan.stakeField
-                ?: return abort(stake, "Stake box vanished after layout settle", LogCategory.ERROR, stakeReadText)
+                ?: return abort(stake, "Stake box vanished after layout settle", LogCategory.ERROR, stakeReadText, dismissImeIfOpened = touchTapUsedForStake)
             val reVerifiedValue = AccessibilityController.parseNumericValue(freshStakeField.primaryText())
             if (reVerifiedValue == null || abs(reVerifiedValue - stake) > config.stakeTolerance) {
                 return abort(
                     stake,
                     "stake could not be verified after settle (field shows ${freshStakeField.primaryText()})",
                     LogCategory.ERROR,
-                    freshStakeField.primaryText()
+                    freshStakeField.primaryText(),
+                    dismissImeIfOpened = touchTapUsedForStake
                 )
             }
 
             val settledBetBtn = settledScan.betButton
                 ?: buildCalibratedBetTarget(settledScan)
-                ?: return abort(stake, "Bet button vanished after settle", LogCategory.ERROR, freshStakeField.primaryText())
+                ?: return abort(stake, "Bet button vanished after settle", LogCategory.ERROR, freshStakeField.primaryText(), dismissImeIfOpened = touchTapUsedForStake)
             if (!settledBetBtn.isEnabled || !settledBetBtn.isVisible) {
-                return abort(stake, "Bet button disabled after settle", LogCategory.SKIP, freshStakeField.primaryText())
+                return abort(stake, "Bet button disabled after settle", LogCategory.SKIP, freshStakeField.primaryText(), dismissImeIfOpened = touchTapUsedForStake)
             }
 
             if (budgetExpired()) {
-                return abort(stake, "Bet window budget expired before tap", LogCategory.SKIP, freshStakeField.primaryText())
+                return abort(stake, "Bet window budget expired before tap", LogCategory.SKIP, freshStakeField.primaryText(), dismissImeIfOpened = touchTapUsedForStake)
             }
 
             freshStakeReadBack = freshStakeField.primaryText()
@@ -489,8 +481,13 @@ class BetSequence(
         stake: Double,
         reason: String,
         category: LogCategory,
-        stakeReadBack: String = ""
+        stakeReadBack: String = "",
+        dismissImeIfOpened: Boolean = false
     ): BetAttemptResult {
+        if (dismissImeIfOpened && driver.hasImeWindow()) {
+            driver.closeKeyboardAndWaitLayoutSettleDetailed(50L, 500L, null)
+        }
+        driver.clearDebounceGroup("bet")
         onLog(category, reason, "Wanted ${StakeCalculator.formatStake(stake)}")
         return BetAttemptResult(
             placed = false,

@@ -130,9 +130,11 @@ class ScanScheduler(
         preferredBetPanelBounds: RectBounds? = null,
         allowSamePackageWindowTransition: Boolean = false,
         preferredCashOutPanelBounds: RectBounds? = null,
-        minSamePackageIntervalMs: Long = 250L
+        minSamePackageIntervalMs: Long = 250L,
+        allowLauncherExitCheck: Boolean = false
     ): ScreenMap? {
-        if (AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
+        val isLauncher = allowLauncherExitCheck && AccessibilityController.isLauncherPackage(packageName)
+        if (!isLauncher && AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
             return null
         }
 

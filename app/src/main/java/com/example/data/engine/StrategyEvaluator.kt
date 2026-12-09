@@ -66,11 +66,11 @@ object StrategyEvaluator {
         rules: List<StrategyRule>,
         multipliersNewestFirst: List<Double>,
         consumedSignatures: Set<String> = emptySet(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        latestOrderIndex: Long = (multipliersNewestFirst.size - 1).coerceAtLeast(0).toLong()
     ): StrategyEvaluationResult {
-        val total = multipliersNewestFirst.size
         val syntheticRecords = multipliersNewestFirst.mapIndexed { idx, m ->
-            val orderFromStart = total - 1 - idx
+            val orderFromStart = (latestOrderIndex - idx).coerceAtLeast(0L)
             RoundRecord(
                 roundId = "M-$orderFromStart",
                 timestampMs = nowMs - (idx * 5000L),

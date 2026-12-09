@@ -543,13 +543,14 @@ class GameSessionRecoveryTest {
             assertEquals(listOf("5.00", "10.00"), platform.setTextHistory)
             assertEquals(1, engine.state.value.consecutiveLosses)
 
-            // Loss #2 settles while phase is CRASHED (no betButton on screen -> next stake becomes 20.00 before exit)
+            // Loss #2 settles while phase is CRASHED (no betButton on screen -> next stake becomes 20.00 and pre-edited before exit, zero extra bet taps)
             testScheduler.advanceTimeBy(3000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.35, 1.20, 1.40), phase = GamePhase.CRASHED, stakeText = "10.00"))
             runCurrent()
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
-            assertEquals(2, platform.setTextHistory.size)
+            assertEquals(2, platform.clickedNodes.count { it == "bet_btn" })
+            assertEquals("20.00", platform.currentStakeText)
 
             // User accidentally exits to homepage BEFORE next round opens
             val homepage = ScreenMap(
@@ -574,19 +575,20 @@ class GameSessionRecoveryTest {
 
             // Game reopens on high crash 3.50x (no bet on reopen confirmation scan)
             testScheduler.advanceTimeBy(2000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(3.50, 1.35, 1.20), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(3.50, 1.35, 1.20), phase = GamePhase.BETTING_OPEN, stakeText = "20.00"))
             runCurrent()
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
             assertEquals("Game recovered", engine.state.value.statusLine)
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
-            assertEquals(2, platform.setTextHistory.size)
+            assertEquals(2, platform.clickedNodes.count { it == "bet_btn" })
 
             // Next valid Blue signal 1.15x arrives -> MUST bet TZS 20.00 (never reset to TZS 5.00!)
             testScheduler.advanceTimeBy(3000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.15, 3.50, 1.35), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
             runCurrent()
-            assertEquals(listOf("5.00", "10.00", "20.00"), platform.setTextHistory)
+            assertEquals(3, platform.clickedNodes.count { it == "bet_btn" })
+            assertEquals("20.00", platform.currentStakeText)
 
             engine.stopForExit()
             runCurrent()
@@ -980,25 +982,27 @@ class GameSessionRecoveryTest {
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(4.20, 3.10), stakeText = "1.00"))
             runCurrent()
             testScheduler.advanceTimeBy(2000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.50, 4.20, 3.10), stakeText = "1.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.50, 4.20, 3.10), stakeText = platform.currentStakeText ?: "1.00"))
             runCurrent()
             testScheduler.advanceTimeBy(2000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.60, 1.50, 4.20), stakeText = "1.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.60, 1.50, 4.20), stakeText = platform.currentStakeText ?: "1.00"))
             runCurrent()
+            assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
             assertEquals(listOf("10.00"), platform.setTextHistory)
 
-            // Loss #1 settles on CRASHED (sets next stake = 20.00, losses = 1)
+            // Loss #1 settles on CRASHED (sets next stake = 20.00, losses = 1, pre-edits stake to 20.00)
             testScheduler.advanceTimeBy(2000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.40, 1.60, 1.50), phase = GamePhase.CRASHED, stakeText = "10.00"))
             runCurrent()
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
+            assertEquals("20.00", platform.currentStakeText)
 
             // High crash 3.50x resets pattern match count (requires a brand new 2-Blue signal!)
             testScheduler.advanceTimeBy(2000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(3.50, 1.40, 1.60), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(3.50, 1.40, 1.60), phase = GamePhase.BETTING_OPEN, stakeText = platform.currentStakeText ?: "20.00"))
             runCurrent()
-            assertEquals(1, platform.setTextHistory.size)
+            assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
 
             // Exit game -> recover game -> reopen on single Blue (1.30x): signal NOT met yet -> MUST wait for 2nd Blue!
             val home = ScreenMap(
@@ -1019,21 +1023,22 @@ class GameSessionRecoveryTest {
 
             // Recover back into game with high crash -> MUST NOT generate a new signal or place a bet!
             testScheduler.advanceTimeBy(2000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(2.90, 3.50, 1.40), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(2.90, 3.50, 1.40), phase = GamePhase.BETTING_OPEN, stakeText = platform.currentStakeText ?: "20.00"))
             runCurrent()
             assertEquals("Game recovered", engine.state.value.statusLine)
-            assertEquals(1, platform.setTextHistory.size)
+            assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
 
             // 1st Blue (1.30x) -> still waiting for 2nd Blue
             testScheduler.advanceTimeBy(3000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.30, 2.90, 3.50), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.30, 2.90, 3.50), phase = GamePhase.BETTING_OPEN, stakeText = platform.currentStakeText ?: "20.00"))
             runCurrent()
-            assertEquals(1, platform.setTextHistory.size)
+            assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
 
-            // 2nd Blue (1.45x) -> signal-based recovery triggers Bet #2 at preserved stake 20.00!
+            // 2nd Blue (1.45x) -> signal-based recovery triggers Bet #2 immediately at preserved & pre-edited stake 20.00!
             testScheduler.advanceTimeBy(3000L)
-            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.45, 1.30, 2.90), phase = GamePhase.BETTING_OPEN, stakeText = "10.00"))
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(1.45, 1.30, 2.90), phase = GamePhase.BETTING_OPEN, stakeText = platform.currentStakeText ?: "20.00"))
             runCurrent()
+            assertEquals(2, platform.clickedNodes.count { it == "bet_btn" })
             assertEquals(listOf("10.00", "20.00"), platform.setTextHistory)
 
             engine.stopForExit()
@@ -1090,7 +1095,8 @@ class GameSessionRecoveryTest {
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
             runCurrent()
 
-            // Wrong game (JetX) opened inside same platform -> MUST NOT accept as recovered or place any bet
+            val editCountBeforeWrongGame = platform.setTextHistory.size
+            // Wrong game (JetX) opened inside same platform -> MUST NOT accept as recovered, pre-edit JetX, or place any bet
             val wrongGame = gameSnapshot(
                 nowMs = testScheduler.currentTime,
                 fullUrl = "https://www.betpawa.co.tz/jetx",
@@ -1103,7 +1109,8 @@ class GameSessionRecoveryTest {
             testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, wrongGame)
             runCurrent()
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertEquals(editCountBeforeWrongGame, platform.setTextHistory.size)
+            assertTrue(platform.clickedNodes.none { it == "bet_btn" })
             assertTrue(engine.state.value.recoveryState.isInRecoveryFlow)
 
             // Exhaust retries on an unavailable page with no matching game target -> transitions cleanly to RECOVERY_FAILED
@@ -1329,6 +1336,109 @@ class GameSessionRecoveryTest {
             engine.stopForExit()
             runCurrent()
         } finally {
+            db.close()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Test 13 — Never exit active game URL via Home click; protect & ring on launcher exit
+    // ------------------------------------------------------------------
+    @Test
+    fun `test 13 exit protection never clicks home on active game url and launcher exit recovers with alarm`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        try {
+            app.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+            val repo = BetManagerRepository(app, db.betManagerDao())
+            repo.ensureInitialized()
+            repo.saveConfig(StrategyConfig(baseStake = 10.0, scanHeartbeatMs = 60_000L).normalized())
+            repo.setGameExitAlarmEnabled(true)
+
+            val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime })
+            platform.currentScreen = gameSnapshot(testScheduler.currentTime)
+            val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
+            val engine = AutomationEngine(repo, CoroutineScope(SupervisorJob() + dispatcher))
+            engine.attachExitAlarmContext(app)
+            engine.attachAccessibility(AutoTouchDriver(platform), scheduler)
+            engine.start()
+            runCurrent()
+            waitUntilEngineStarted(engine, scheduler, 10.0) { runCurrent() }
+
+            // Establish active session on Aviator URL
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
+            runCurrent()
+            assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+
+            // 1) Transient popup on the SAME active game URL exposes "Home" and "Casino" links with URL-launch disabled:
+            // Must wait cleanly and NEVER click "Home" / "Casino" or exit the active game URL!
+            platform.urlLaunchEnabled = false
+            val popupOnActiveUrl = ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                siteUrl = "BetPawa",
+                fullUrl = "https://www.betpawa.co.tz/aviator",
+                platformHost = "betpawa.co.tz",
+                phase = GamePhase.UNKNOWN,
+                platformScreenType = PlatformScreenType.GAME_ACTIVE,
+                visibleTexts = listOf("Aviator", "Home", "Casino"),
+                clickableTargets = listOf(
+                    UiTarget("nav_home", RectBounds(20, 120, 180, 200), text = "Home", isClickable = true),
+                    UiTarget("nav_casino", RectBounds(200, 120, 380, 200), text = "Casino", isClickable = true)
+                )
+            )
+            repeat(3) {
+                testScheduler.advanceTimeBy(2000L)
+                emitScreen(engine, platform, popupOnActiveUrl)
+                runCurrent()
+            }
+            assertTrue("Must NEVER click Home on active game URL: ${platform.clickedNodes}", platform.clickedNodes.none { it == "nav_home" || it == "nav_casino" })
+            assertTrue(platform.openedUrls.isEmpty())
+
+            // Return to game clears transient missing state
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
+            runCurrent()
+            assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+
+            // 2) Accidental user exit to Android Launcher -> MUST trigger exit alarm AND reopen saved game URL!
+            platform.urlLaunchEnabled = true
+            val launcherScreen = ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.google.android.apps.nexuslauncher",
+                phase = GamePhase.UNKNOWN,
+                platformScreenType = PlatformScreenType.UNKNOWN,
+                visibleTexts = listOf("Phone", "Messages", "Chrome"),
+                clickableTargets = listOf(
+                    UiTarget("home_shortcut", RectBounds(100, 1200, 300, 1380), text = "Home", isClickable = true)
+                )
+            )
+            testScheduler.advanceTimeBy(1000L)
+            emitScreen(engine, platform, launcherScreen)
+            runCurrent()
+            assertTrue(
+                "Accidental exit to Android launcher must trigger exit alarm",
+                com.example.service.AlarmAudioController.activeAlarmTitle.value != null
+            )
+
+            testScheduler.advanceTimeBy(1500L)
+            emitScreen(engine, platform, launcherScreen)
+            runCurrent()
+            assertEquals(listOf("https://www.betpawa.co.tz/aviator" to "com.android.chrome"), platform.openedUrls)
+            assertTrue(platform.clickedNodes.none { it == "home_shortcut" })
+
+            // Restoring back to game stops the exit alarm cleanly
+            testScheduler.advanceTimeBy(1500L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
+            runCurrent()
+            assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+            assertEquals(null, com.example.service.AlarmAudioController.activeAlarmTitle.value)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            com.example.service.AlarmAudioController.stopAlarm(app)
             db.close()
         }
     }

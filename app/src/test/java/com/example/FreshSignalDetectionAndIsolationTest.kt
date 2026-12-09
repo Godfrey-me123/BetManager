@@ -33,6 +33,7 @@ import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -257,9 +258,9 @@ class FreshSignalDetectionAndIsolationTest {
             engine.handleScreenEvent(snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
             testScheduler.advanceUntilIdle()
 
-            // MUST NOT BET on the old historical 18.50x crash!
-            assertTrue("Old historical multiplier must not trigger a bet on start", platform.setTextHistory.isEmpty())
-            assertTrue(platform.gestureTaps.isEmpty())
+            // MUST NOT BET on the old historical 18.50x crash! (pre-edit of stake box may run, zero Bet taps allowed)
+            assertTrue("Old historical multiplier must not trigger a bet on start", platform.gestureTaps.isEmpty())
+            assertFalse(engine.hasActiveBetLock())
 
             engine.stopForExit()
             runCurrent()
@@ -314,36 +315,42 @@ class FreshSignalDetectionAndIsolationTest {
             suspend fun pushRibbon(ribbon: List<Double>, phase: GamePhase = GamePhase.BETTING_OPEN) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, phase, stakeTarget, betTarget))
+                val liveStake = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, phase, liveStake, betTarget))
                 testScheduler.advanceUntilIdle()
             }
 
             engine.start()
             runCurrent()
             awaitEngineReady(engine, 20.0, testScheduler)
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertTrue(platform.gestureTaps.isEmpty())
 
             // Live monitoring observes a NEW live big multiplier (15.00x)
             pushRibbon(listOf(15.00, 1.40, 1.80), phase = GamePhase.CRASHED)
 
-            // 1 minute later: wait period (2 min) has not finished yet -> NO bet
+            // 1 minute later: wait period (2 min) has not finished yet -> NO bet tap (stake already pre-edited)
             testScheduler.advanceTimeBy(60_000L)
-            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+            val liveStakeWait = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, liveStakeWait, betTarget))
             testScheduler.advanceUntilIdle()
-            assertTrue("Still waiting for 2 min wait to elapse", platform.setTextHistory.isEmpty())
+            assertTrue("Still waiting for 2 min wait to elapse", platform.gestureTaps.isEmpty())
+            assertEquals("20.00", platform.currentStakeText)
 
             // 2 minutes later: wait period completes -> TRIGGERS EXACTLY ONCE!
             testScheduler.advanceTimeBy(65_000L)
-            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+            val liveStakeTrigger = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, liveStakeTrigger, betTarget))
             testScheduler.advanceUntilIdle()
 
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(listOf("20.00"), platform.setTextHistory)
 
             // Repeated scan of the same matured event -> MUST NOT trigger again!
             testScheduler.advanceTimeBy(5000L)
-            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(15.00, 1.40, 1.80), GamePhase.BETTING_OPEN, liveStakeTrigger, betTarget))
             testScheduler.advanceUntilIdle()
 
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(1, platform.setTextHistory.size)
 
             engine.stopForExit()
@@ -429,8 +436,9 @@ class FreshSignalDetectionAndIsolationTest {
             )
             testScheduler.advanceUntilIdle()
 
-            // JetX strategy MUST NOT trigger on Aviator game!
-            assertTrue("JetX strategy must not place a bet on Aviator", platform.setTextHistory.isEmpty())
+            // JetX strategy MUST NOT trigger a bet on Aviator game!
+            assertTrue("JetX strategy must not place a bet on Aviator", platform.gestureTaps.isEmpty())
+            assertFalse(engine.hasActiveBetLock())
             engine.stopForExit()
             runCurrent()
 
@@ -438,6 +446,7 @@ class FreshSignalDetectionAndIsolationTest {
             currentGameName = "JetX"
             currentDetectedId = "jetx"
             currentRibbon = listOf(1.40, 1.60)
+            platform.currentStakeText = "10.00"
             platform.setTextHistory.clear()
 
             val jetxEngine = createEngineWithPlatform(repo, testScheduler, platform)
@@ -461,7 +470,8 @@ class FreshSignalDetectionAndIsolationTest {
             )
             testScheduler.advanceUntilIdle()
 
-            assertEquals("JetX strategy must bet when JetX qualifies", listOf("20.00"), platform.setTextHistory)
+            assertEquals("JetX strategy must bet when JetX qualifies", 1, platform.gestureTaps.size)
+            assertEquals("JetX strategy must set stake to 20.00", listOf("20.00"), platform.setTextHistory)
 
             jetxEngine.stopForExit()
             runCurrent()
@@ -618,29 +628,32 @@ class FreshSignalDetectionAndIsolationTest {
             testScheduler.advanceTimeBy(1000L)
             engine.handleScreenEvent(snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget))
             testScheduler.advanceUntilIdle()
+            assertEquals(1, platform.gestureTaps.size)
             assertEquals(listOf("25.00"), platform.setTextHistory)
 
-            // Repeated scan in same minute (after round finishes) must NOT replay
+            // Repeated scan in same minute (after round finishes) must NOT replay Bet tap
             testScheduler.advanceTimeBy(2000L)
-            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(2.40, 1.50, 2.20), GamePhase.CRASHED, stakeTarget, betTarget))
+            val liveAfterBet = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(2.40, 1.50, 2.20), GamePhase.CRASHED, liveAfterBet, betTarget))
             testScheduler.advanceUntilIdle()
 
             platform.currentStakeText = "10.00"
             testScheduler.advanceTimeBy(2000L)
             engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(2.40, 1.50, 2.20), GamePhase.BETTING_OPEN, stakeTarget, betTarget))
             testScheduler.advanceUntilIdle()
-            assertEquals(1, platform.setTextHistory.size)
+            assertEquals(1, platform.gestureTaps.size)
 
-            // Restart within same minute must NOT replay
+            // Restart within same minute must NOT replay Bet tap
             engine.stop("user paused")
             runCurrent()
             engine.start()
             runCurrent()
             awaitEngineReady(engine, 25.0, testScheduler)
             testScheduler.advanceTimeBy(1000L)
-            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(2.40, 1.50, 2.20), GamePhase.BETTING_OPEN, stakeTarget, betTarget))
+            val liveAfterRestart = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+            engine.handleScreenEvent(snapshot(testScheduler.currentTime, listOf(2.40, 1.50, 2.20), GamePhase.BETTING_OPEN, liveAfterRestart, betTarget))
             testScheduler.advanceUntilIdle()
-            assertEquals(1, platform.setTextHistory.size)
+            assertEquals(1, platform.gestureTaps.size)
 
             engine.stopForExit()
             runCurrent()
@@ -709,14 +722,16 @@ class FreshSignalDetectionAndIsolationTest {
             runCurrent()
             awaitEngineReady(engine, 30.0, testScheduler)
 
-            // Aviator gets ONE Blue (1.40x) -> 1/2, should NOT bet yet
+            // Aviator gets ONE Blue (1.40x) -> 1/2, should NOT bet yet (stake pre-edited to 30.00)
             testScheduler.advanceTimeBy(2000L)
             currentRibbon = listOf(1.40, 3.20, 2.40)
+            val aviatorLiveStake = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
             engine.handleScreenEvent(
-                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget, "Aviator", "aviator")
+                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, aviatorLiveStake, betTarget, "Aviator", "aviator")
             )
             testScheduler.advanceUntilIdle()
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertTrue(platform.gestureTaps.isEmpty())
+            assertEquals("30.00", platform.currentStakeText)
 
             // End Aviator session cleanly and start a JetX session on the SAME repository with ALL-mode strategy.
             // JetX observes ONE Blue (1.50x) -> must NOT combine Aviator's 1.40x + JetX's 1.50x into a 2-Blue signal!
@@ -733,20 +748,23 @@ class FreshSignalDetectionAndIsolationTest {
 
             currentRibbon = listOf(1.50, 3.00, 2.50)
             testScheduler.advanceTimeBy(2000L)
+            val jetxLiveStake = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
             jetxEngine.handleScreenEvent(
-                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget, "JetX", "jetx")
+                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, jetxLiveStake, betTarget, "JetX", "jetx")
             )
             testScheduler.advanceUntilIdle()
-            assertTrue("Must not combine 1 Blue from Aviator with 1 Blue from JetX", platform.setTextHistory.isEmpty())
+            assertTrue("Must not combine 1 Blue from Aviator with 1 Blue from JetX", platform.gestureTaps.isEmpty())
 
             // JetX gets a 2nd Blue (1.60x) -> now JetX legitimately completes 2 Blues and bets once!
             currentRibbon = listOf(1.60, 1.50, 3.00)
             testScheduler.advanceTimeBy(2000L)
+            val jetxBetStake = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
             jetxEngine.handleScreenEvent(
-                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, stakeTarget, betTarget, "JetX", "jetx")
+                snapshot(testScheduler.currentTime, currentRibbon, GamePhase.BETTING_OPEN, jetxBetStake, betTarget, "JetX", "jetx")
             )
             testScheduler.advanceUntilIdle()
-            assertEquals(listOf("30.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals("30.00", platform.currentStakeText)
 
             jetxEngine.stopForExit()
             runCurrent()

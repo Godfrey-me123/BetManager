@@ -205,7 +205,8 @@ class RecoveryStrategyAuthorizationTest {
             suspend fun pushRibbon(ribbon: List<Double>, phase: GamePhase = GamePhase.BETTING_OPEN) {
                 testScheduler.advanceTimeBy(4000L)
                 currentRibbon = ribbon
-                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, phase, stakeTarget, betTarget))
+                val liveStakeTarget = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text)
+                engine.handleScreenEvent(snapshot(testScheduler.currentTime, ribbon, phase, liveStakeTarget, betTarget))
                 testScheduler.advanceUntilIdle()
             }
 
@@ -216,27 +217,30 @@ class RecoveryStrategyAuthorizationTest {
             // 1. Pink signal 12.00x -> places base stake 100.00
             pushRibbon(listOf(12.00, 1.50, 2.20))
             assertEquals(listOf("100.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
 
-            // 2. Confirmed LOSS at 1.30x -> activates continuous recovery & doubles stake to 200.00
+            // 2. Confirmed LOSS at 1.30x -> activates continuous recovery, doubles stake to 200.00, and pre-edits box;
             // Non-qualifying crash -> MUST NOT force a bet!
             pushRibbon(listOf(1.30, 12.00, 1.50))
             assertTrue(engine.state.value.isContinuousRecoveryActive)
             assertEquals(200.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
             assertFalse("No bet without qualifying signal during active recovery", engine.hasActiveBetLock())
-            assertEquals(listOf("100.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
+            assertEquals("200.00", platform.currentStakeText)
 
-            // 3. Subsequent non-qualifying rounds (1.40x, 3.10x) -> STILL no bet, stake preserved at 200.00!
+            // 3. Subsequent non-qualifying rounds (1.40x, 3.10x) -> STILL no bet, stake preserved & pre-edited at 200.00!
             pushRibbon(listOf(1.40, 1.30, 12.00))
             pushRibbon(listOf(3.10, 1.40, 1.30))
             assertFalse(engine.hasActiveBetLock())
             assertEquals(200.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
-            assertEquals(listOf("100.00"), platform.setTextHistory)
+            assertEquals(1, platform.gestureTaps.size)
 
-            // 4. Fresh Pink signal 14.50x arrives -> NOW authorizes bet using progressed 200.00 stake!
+            // 4. Fresh Pink signal 14.50x arrives -> NOW authorizes instant bet using pre-edited 200.00 stake!
             pushRibbon(listOf(14.50, 3.10, 1.40))
             assertTrue(engine.hasActiveBetLock())
+            assertEquals(2, platform.gestureTaps.size)
             assertEquals(listOf("100.00", "200.00"), platform.setTextHistory)
 
             engine.stopForExit()

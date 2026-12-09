@@ -445,11 +445,17 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !::scheduler.isInitialized) return
         val pkg = event.packageName?.toString()
-        if (AccessibilityController.isIgnoredSystemPackage(pkg, packageName)) return
-
         val isWindowStateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         val isWindowContentChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         if (!isWindowStateChanged && !isWindowContentChanged) return
+
+        val launcherExitMonitor = isWindowStateChanged &&
+            AccessibilityController.isLauncherPackage(pkg) &&
+            ::engine.isInitialized &&
+            engine.state.value.isRunning &&
+            engine.hasIdentifiedActiveGameSession() &&
+            !engine.isBetActionActive()
+        if (!launcherExitMonitor && AccessibilityController.isIgnoredSystemPackage(pkg, packageName)) return
 
         val targetBounds = if (::engine.isInitialized) engine.activeTargetBounds() else null
         val cashOutBounds = if (::engine.isInitialized) engine.activeCashOutScanBounds() else null
@@ -470,7 +476,8 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     preferredBetPanelBounds = targetBounds,
                     allowSamePackageWindowTransition = allowSamePkg,
                     preferredCashOutPanelBounds = cashOutBounds,
-                    minSamePackageIntervalMs = if (recovering) 100L else 250L
+                    minSamePackageIntervalMs = if (recovering) 100L else 250L,
+                    allowLauncherExitCheck = launcherExitMonitor
                 )
                 if (scan != null) {
                     engine.handleScreenEvent(scan)

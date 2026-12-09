@@ -95,6 +95,25 @@ object AccessibilityController {
         return BROWSER_PACKAGE_HINTS.any { lower.contains(it) }
     }
 
+    private val LAUNCHER_PACKAGES = setOf(
+        "com.sec.android.app.launcher",
+        "com.google.android.apps.nexuslauncher",
+        "com.android.launcher3",
+        "com.miui.home",
+        "com.oppo.launcher",
+        "com.vivo.launcher",
+        "com.huawei.android.launcher",
+        "com.oneplus.launcher",
+        "com.transsion.hilauncher",
+        "com.transsion.xoslauncher"
+    )
+
+    fun isLauncherPackage(pkg: String?): Boolean {
+        val lower = pkg?.trim()?.lowercase().orEmpty()
+        if (lower.isBlank()) return false
+        return lower in LAUNCHER_PACKAGES || lower.contains("launcher")
+    }
+
     fun isIgnoredSystemPackage(pkg: String?, ownPackage: String): Boolean {
         if (pkg.isNullOrBlank()) return true
         if (pkg == ownPackage) return true
@@ -1611,6 +1630,7 @@ object AccessibilityController {
 
     fun parseNumericValue(raw: String): Double? {
         val cleaned = raw.replace(",", "")
+            .replace(Regex("(?<=\\d)[\\s\\u00A0\\u202F]+(?=\\d{3}(?:\\D|$))"), "")
         val match = Regex("(\\d+(?:\\.\\d+)?)").find(cleaned) ?: return null
         return match.groupValues[1].toDoubleOrNull()
     }
