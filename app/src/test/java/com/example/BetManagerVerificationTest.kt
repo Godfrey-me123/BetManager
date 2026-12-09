@@ -393,7 +393,7 @@ class BetManagerVerificationTest {
                     timestampMs = testScheduler.currentTime,
                     packageName = "com.android.chrome",
                     phase = GamePhase.BETTING_OPEN,
-                    stakeField = stakeTarget,
+                    stakeField = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text),
                     betButton = betTarget,
                     autoCashOutState = SwitchState.UNREADABLE,
                     autoCashOutTarget = null
@@ -946,25 +946,29 @@ class BetManagerVerificationTest {
                     ribbonMultipliers = ribbon,
                     winBannerAmount = winBannerAmount,
                     cashedOutMultiplier = cashedOutMultiplier,
-                    stakeField = stakeTarget,
+                    stakeField = stakeTarget.copy(text = platform.currentStakeText ?: stakeTarget.text),
                     betButton = if (hasCancel || phase != GamePhase.BETTING_OPEN) null else betTarget,
                     cancelButton = if (hasCancel) UiTarget("cancel", RectBounds(520, 1100, 980, 1240), text = "Cancel", isClickable = true) else null
                 )
 
-            // 1. Baseline high crash -> no bet
+            // 1. Baseline high crash -> pre-edits stake cleanly without betting
             testScheduler.advanceTimeBy(1000L)
             engine.handleScreenEvent(snapshot(listOf(3.10, 4.20)))
             testScheduler.advanceUntilIdle()
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertEquals(listOf("1000.00"), platform.setTextHistory)
+            assertTrue(platform.gestureTaps.isEmpty())
+            assertFalse(engine.hasActiveBetLock())
 
-            // 2. Passive high crash (5.10x) -> no signal, no bet, stake unchanged
+            // 2. Passive high crash (5.10x) -> no signal, no bet, stake unchanged, no duplicate edit
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(5.10, 3.10, 4.20)))
             testScheduler.advanceUntilIdle()
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertEquals(listOf("1000.00"), platform.setTextHistory)
+            assertTrue(platform.gestureTaps.isEmpty())
+            assertFalse(engine.hasActiveBetLock())
 
             // 3. Qualifying Blue crash 1.40x triggers Bet #1 at 1,000.00
             testScheduler.advanceTimeBy(4000L)

@@ -192,6 +192,8 @@ object AccessibilityController {
             )
         }
 
+        val viewportBounds = computeViewportBounds(visibleNodes)
+
         // Detect Bet buttons (exclude "Bet" tab headers by checking action wording or size/context).
         val betButtons = findBetActionButtons(visibleNodes)
             .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
@@ -328,6 +330,24 @@ object AccessibilityController {
             stakeField = stakeField,
             stageFloorY = panelTopY ?: Int.MAX_VALUE
         )
+        val excludedExitBounds = (
+            betButtons.map { it.target.bounds } +
+                cancelButtons.map { it.target.bounds } +
+                cashOutButtons.map { it.target.bounds } +
+                visibleNodes
+                    .filter { isStakeStepperMinus(it.target) || isStakeStepperPlus(it.target) }
+                    .map { it.target.bounds } +
+                listOfNotNull(
+                    stakeField,
+                    minusStepper,
+                    plusStepper,
+                    autoTabButton,
+                    betTabButton,
+                    settlementEvidence.autoCashOutSwitchTarget,
+                    settlementEvidence.autoCashOutTargetField
+                ).map { it.bounds }
+            ).filter { !it.isEmpty }
+        val exitControlTargets = findExitControlTargets(visibleNodes, viewportBounds, excludedExitBounds)
 
         val hasGameControls = packageName.isNotBlank() && (
             selectedBetButton != null ||
@@ -386,7 +406,9 @@ object AccessibilityController {
             platformScreenType = screenType,
             detectedGameId = detectedGameId,
             visibleTexts = visibleTexts,
-            clickableTargets = clickableTargets
+            clickableTargets = clickableTargets,
+            exitControlTargets = exitControlTargets,
+            viewportBounds = viewportBounds
         )
     }
 
@@ -461,6 +483,7 @@ object AccessibilityController {
                 !isTabButton(t, "auto", visibleNodes) &&
                 !excludedText &&
                 !isUrl &&
+                !isExitControlCandidate(t, viewport = computeViewportBounds(visibleNodes)) &&
                 isButtonLike &&
                 t.bounds.height >= 36 &&
                 t.bounds.width >= 48 &&
@@ -552,6 +575,7 @@ object AccessibilityController {
                 !isTabButton(t, "auto", visibleNodes) &&
                 !excludedText &&
                 !isUrl &&
+                !isExitControlCandidate(t, viewport = computeViewportBounds(visibleNodes)) &&
                 isButtonLike &&
                 t.bounds.height >= 32 &&
                 t.bounds.width >= 48 &&
@@ -705,7 +729,8 @@ object AccessibilityController {
                 effectiveLower.contains("cancel") ||
                 effectiveLower.contains("cash") ||
                 viewLower.contains("cancel") ||
-                viewLower.contains("cash")
+                viewLower.contains("cash") ||
+                isExitControlCandidate(target)
             if ((looksLikeBetText || looksLikeBetId) && !excludedBetCandidate) {
                 val parent = node.parentId?.let { nodeById[it] }
                 val parentLower = parent?.target?.primaryText()?.trim()?.lowercase().orEmpty()
@@ -790,7 +815,8 @@ object AccessibilityController {
                 lower == "bet" ||
                 lower.contains("history") ||
                 lower.contains("all bets") ||
-                lower.contains("my bets")
+                lower.contains("my bets") ||
+                isExitControlCandidate(target)
         }
 
         fun isActionCashOutText(lower: String): Boolean {
@@ -1633,5 +1659,194 @@ object AccessibilityController {
             .replace(Regex("(?<=\\d)[\\s\\u00A0\\u202F]+(?=\\d{3}(?:\\D|$))"), "")
         val match = Regex("(\\d+(?:\\.\\d+)?)").find(cleaned) ?: return null
         return match.groupValues[1].toDoubleOrNull()
+    }
+
+    private val EXIT_SINGLE_GLYPHS = setOf("x", "×", "✕", "✖", "✗", "✘", "[x]", "(x)")
+    private val EXIT_WORD_REGEX = Regex("""\b(close|exit|leave|quit|back|leave\s+game|exit\s+game|close\s+game|quit\s+game)\b""", RegexOption.IGNORE_CASE)
+    private val EXIT_VIEW_ID_REGEX = Regex("""(^|[_\-./:])(close|exit|leave|quit|back|ic_close|btn_close|icon_close|close_btn|exit_btn|btn_exit|btn_back|back_btn|exit_game|leave_game|quit_game|game_exit)([_\-./:]|$)""", RegexOption.IGNORE_CASE)
+
+    fun isExitControlText(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return false
+        val lower = trimmed.lowercase()
+        if (ANY_MULTIPLIER_REGEX.matches(lower) || lower == "2x" || lower == "x2" || lower == "×2") {
+            return false
+        }
+        val lines = lower.split('\n', '\r').map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.any { it in EXIT_SINGLE_GLYPHS }) return true
+        if (trimmed.length <= 48 && EXIT_WORD_REGEX.containsMatchIn(lower)) {
+            val isExplicitGameExit = lower.contains("exit") || lower.contains("leave") || lower.contains("quit") || lower.contains("close")
+            val isSafeAction = (lower.contains("bet") || lower.contains("cash out") || lower.contains("cashout")) && !isExplicitGameExit
+            if (!isSafeAction) return true
+        }
+        return false
+    }
+
+    fun isExitControlViewId(rawViewId: String): Boolean {
+        val id = rawViewId.trim().lowercase()
+        if (id.isBlank()) return false
+        if (id.contains("url_bar") || id.contains("omnibox") || id.contains("address_bar")) return false
+        return EXIT_VIEW_ID_REGEX.containsMatchIn(id)
+    }
+
+    fun isLegitimateGameActionLabel(target: UiTarget): Boolean {
+        val lower = target.primaryText().trim().lowercase()
+        val idLower = target.viewId.trim().lowercase()
+        val hasExitSignal = isExitControlText(target.text) ||
+            isExitControlText(target.contentDescription) ||
+            isExitControlText(target.hintText) ||
+            isExitControlViewId(target.viewId)
+        if (hasExitSignal) return false
+        return lower == "bet" ||
+            lower == "place bet" ||
+            lower.startsWith("bet\n") ||
+            lower.startsWith("bet ") ||
+            lower.startsWith("cancel") ||
+            lower.startsWith("cash out") ||
+            lower.startsWith("cashout") ||
+            lower == "-" || lower == "+" || lower == "−" ||
+            idLower.contains("bet_button") ||
+            idLower == "btn_bet" ||
+            idLower.contains("cash_out") ||
+            idLower.contains("cashout") ||
+            idLower.contains("stake")
+    }
+
+    fun isExitControlCandidate(
+        target: UiTarget,
+        viewport: RectBounds? = null,
+        extraChildTexts: List<String> = emptyList()
+    ): Boolean {
+        val idLower = target.viewId.trim().lowercase()
+        if (idLower.contains("url_bar") || idLower.contains("omnibox") || idLower.contains("address_bar")) {
+            return false
+        }
+        if (target.isEditable || isLegitimateGameActionLabel(target)) {
+            return false
+        }
+        if (isExitControlViewId(target.viewId)) return true
+        if (isExitControlText(target.text) ||
+            isExitControlText(target.contentDescription) ||
+            isExitControlText(target.hintText) ||
+            extraChildTexts.any { isExitControlText(it) }
+        ) {
+            return true
+        }
+        if (viewport != null &&
+            viewport.width >= 200 &&
+            viewport.height >= 200 &&
+            !target.bounds.isEmpty
+        ) {
+            val childHasGameOrNumericText = extraChildTexts.any { raw ->
+                val c = raw.trim().lowercase()
+                c.isNotBlank() && (
+                    parseNumericValue(c) != null ||
+                        c.contains("bet") ||
+                        c.contains("cash") ||
+                        c.contains("auto") ||
+                        c.contains("stake") ||
+                        c == "-" || c == "+" || c == "−"
+                    )
+            }
+            if (childHasGameOrNumericText) return false
+
+            val inBottomLeft = target.bounds.centerX <= viewport.left + viewport.width * 0.16f &&
+                target.bounds.centerY >= viewport.top + viewport.height * 0.85f
+            val compactSize = target.bounds.width in 16..(viewport.width * 0.16f).toInt() &&
+                target.bounds.height in 16..(viewport.height * 0.10f).toInt()
+            val iconOrButton = target.isClickable ||
+                target.className.contains("Button", ignoreCase = true) ||
+                target.className.contains("Image", ignoreCase = true)
+            val txt = target.primaryText().trim()
+            val ambiguousCornerIcon = txt.isEmpty() ||
+                txt.lowercase() in setOf("<", "<<", "<-", "←", "‹", "«")
+            if (inBottomLeft && compactSize && iconOrButton && ambiguousCornerIcon) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun computeViewportBounds(visibleNodes: List<ScannedNode>): RectBounds? {
+        if (visibleNodes.isEmpty()) return null
+        val left = visibleNodes.minOf { it.target.bounds.left }.coerceAtLeast(0)
+        val top = visibleNodes.minOf { it.target.bounds.top }.coerceAtLeast(0)
+        val right = visibleNodes.maxOf { it.target.bounds.right }
+        val bottom = visibleNodes.maxOf { it.target.bounds.bottom }
+        return RectBounds(left, top, right, bottom).takeIf { !it.isEmpty }
+    }
+
+    private fun findExitControlTargets(
+        visibleNodes: List<ScannedNode>,
+        viewport: RectBounds?,
+        excludedGameBounds: List<RectBounds> = emptyList()
+    ): List<UiTarget> {
+        if (visibleNodes.isEmpty()) return emptyList()
+        val nodeById = visibleNodes.associateBy { it.id }
+        val childrenByParent = visibleNodes.filter { it.parentId != null }.groupBy { it.parentId!! }
+        val vpWidth = viewport?.width?.takeIf { it > 0 } ?: 1080
+        val vpHeight = viewport?.height?.takeIf { it > 0 } ?: 1920
+        val seenKeys = mutableSetOf<String>()
+        val results = mutableListOf<UiTarget>()
+
+        fun collectChildTexts(nodeId: String): List<String> {
+            return childrenByParent[nodeId].orEmpty()
+                .mapNotNull { it.target.primaryText().trim().takeIf { txt -> txt.isNotBlank() } }
+        }
+
+        fun overlapsProtectedGameControl(bounds: RectBounds): Boolean =
+            excludedGameBounds.any { it.overlaps(bounds) }
+
+        fun addTargetIfUnique(t: UiTarget) {
+            if (t.bounds.isEmpty) return
+            if (overlapsProtectedGameControl(t.bounds)) return
+            val key = "${t.nodeId}|${t.bounds.left},${t.bounds.top},${t.bounds.right},${t.bounds.bottom}"
+            if (seenKeys.add(key)) {
+                results += t
+            }
+        }
+
+        for (node in visibleNodes) {
+            val childTexts = collectChildTexts(node.id)
+            if (!isExitControlCandidate(node.target, viewport, childTexts)) continue
+            if (overlapsProtectedGameControl(node.target.bounds)) continue
+            addTargetIfUnique(node.target)
+            // Promote direct clickable parent container (e.g. compact wrapper ViewGroup around an "X" TextView/ImageView)
+            var parentId = node.parentId
+            var depth = 0
+            while (parentId != null && depth < 2) {
+                val parentNode = nodeById[parentId] ?: break
+                val pt = parentNode.target
+                val reasonableParentSize = pt.bounds.width <= (vpWidth * 0.18f).toInt() &&
+                    pt.bounds.height <= (vpHeight * 0.12f).toInt()
+                val parentChildTexts = collectChildTexts(parentNode.id)
+                val parentWrapsGameControls = parentChildTexts.size > 3 || parentChildTexts.any { c ->
+                    val lc = c.lowercase()
+                    parseNumericValue(c) != null ||
+                        lc.contains("bet") ||
+                        lc.contains("cash") ||
+                        lc.contains("auto") ||
+                        lc.contains("stake")
+                }
+                if (pt.isClickable &&
+                    reasonableParentSize &&
+                    !parentWrapsGameControls &&
+                    !isLegitimateGameActionLabel(pt) &&
+                    !overlapsProtectedGameControl(pt.bounds)
+                ) {
+                    addTargetIfUnique(
+                        pt.copy(
+                            text = pt.text.ifBlank { node.target.primaryText() },
+                            contentDescription = pt.contentDescription.ifBlank { node.target.contentDescription },
+                            viewId = pt.viewId.ifBlank { node.target.viewId }
+                        )
+                    )
+                    break
+                }
+                parentId = parentNode.parentId
+                depth++
+            }
+        }
+        return results
     }
 }

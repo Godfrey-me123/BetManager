@@ -55,6 +55,17 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             instance?.restoreOverlayAfterLaunch()
         }
 
+        fun recordLifecycleDiagnostic(context: Context, eventName: String, details: String = "") {
+            val appCtx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    val db = BetManagerDatabase.getInstance(appCtx)
+                    val repo = BetManagerRepository(appCtx, db.betManagerDao())
+                    repo.log(com.example.data.model.LogCategory.DETECTION, "LIFECYCLE: $eventName", details)
+                }
+            }
+        }
+
         /**
          * Stops monitoring & automation, hides all floating hands/panels, cancels notifications,
          * wipes play-session progression/history, and launches ACTION_EXIT_APP when requested.
@@ -63,6 +74,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             if (exited && !relaunchExit) return
             exited = true
             val appCtx = context.applicationContext
+            recordLifecycleDiagnostic(appCtx, "performFullExit", "relaunchExit=$relaunchExit")
             runCatching { AlarmAudioController.stopAlarm() }
             runCatching { sharedEngine?.stopForExit() }
             CoroutineScope(Dispatchers.IO).launch {
@@ -147,6 +159,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         engine.attachPatternAlertManager(alertManager)
         engine.attachStrategyNotificationManager(strategyNotifManager)
         engine.attachAccessibility(driver, scheduler)
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onServiceConnected", "exited=$exited")
 
         overlayManager = FloatingHandsOverlayManager(
             context = this,
@@ -532,6 +545,11 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        recordLifecycleDiagnostic(
+            applicationContext,
+            "AccessibilityService.onConfigurationChanged",
+            "orientation=${newConfig.orientation} widthDp=${newConfig.screenWidthDp} heightDp=${newConfig.screenHeightDp}"
+        )
         if (!::scheduler.isInitialized) return
         serviceScope.launch {
             val scan = scheduler.onOrientationChanged()
@@ -560,17 +578,20 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onInterrupt", "exited=$exited")
         if (::engine.isInitialized) {
             engine.pauseForAccessibilityInterruption("accessibility interrupted", detached = false)
         }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onUnbind", "exited=$exited")
         cleanup()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onDestroy", "exited=$exited")
         cleanup()
         serviceScope.cancel()
         super.onDestroy()

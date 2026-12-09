@@ -35,12 +35,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private val requestedTabState = mutableIntStateOf(-1)
+    private var explicitExitRequested: Boolean = false
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
 
     private fun handleExitIntent(incoming: Intent?): Boolean {
         if (incoming?.action == ACTION_EXIT_APP) {
+            explicitExitRequested = true
             finishAllAndRemoveTask()
             return true
         }
@@ -73,7 +75,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing && !isChangingConfigurations) {
+        com.example.service.ScreenEarnerAccessibilityService.recordLifecycleDiagnostic(
+            applicationContext,
+            "MainActivity.onDestroy",
+            "isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations explicitExit=$explicitExitRequested"
+        )
+        if (explicitExitRequested && isFinishing && !isChangingConfigurations) {
             com.example.service.ScreenEarnerAccessibilityService.performFullExit(applicationContext, relaunchExit = false)
         }
         super.onDestroy()
@@ -112,7 +119,10 @@ class MainActivity : ComponentActivity() {
                     requestedTab = requestedTab,
                     onRequestedTabConsumed = { requestedTabState.intValue = -1 },
                     onSwitchToOverlay = { moveTaskToBack(true) },
-                    onExitActivity = { finishAllAndRemoveTask() }
+                    onExitActivity = {
+                        explicitExitRequested = true
+                        finishAllAndRemoveTask()
+                    }
                 )
             }
         }

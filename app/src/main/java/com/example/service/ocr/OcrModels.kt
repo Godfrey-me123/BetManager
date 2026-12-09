@@ -54,10 +54,11 @@ data class OcrReading(
     val autoCashOutState: Evidence<com.example.service.SwitchState>? = null,
     val autoCashOutTarget: Evidence<Double>? = null,
     val cashedOutMultiplier: Evidence<Double>? = null,
-    val payout: Evidence<Double>? = null
+    val payout: Evidence<Double>? = null,
+    val exitControls: List<com.example.service.UiTarget> = emptyList()
 ) {
     val isEmpty: Boolean
-        get() = gameRegion == null
+        get() = gameRegion == null && exitControls.isEmpty()
 }
 
 /** Compact record attached to a ScreenMap so the engine/logs can see what came from OCR. */

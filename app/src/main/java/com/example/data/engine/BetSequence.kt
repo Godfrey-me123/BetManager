@@ -151,7 +151,13 @@ class BetSequence(
             val toggledAutoSwitch = currentAutoState == com.example.service.SwitchState.OFF && autoSwitch != null
             if (toggledAutoSwitch) {
                 onLog(LogCategory.STAKE, "Enabling game Auto Cash Out", "Toggling game auto cash out switch ON")
-                driver.clickTarget(autoSwitch!!, allowDebounceSkip = false, debounceGroup = "field")
+                driver.clickTarget(
+                    target = autoSwitch!!,
+                    allowDebounceSkip = false,
+                    debounceGroup = "field",
+                    sourceFunction = "BetSequence.execute.autoCashOutSwitch",
+                    actionType = com.example.service.TouchActionType.AUTO_CASHOUT_CONTROL
+                )
                 delay(120L)
             }
             val postSwitchScan = if (toggledAutoSwitch && !budgetExpired()) {
@@ -246,46 +252,44 @@ class BetSequence(
         val preBetStakeField = latestScanForIme.stakeField ?: initialStakeField
         val preBetBetBtn = latestScanForIme.betButton ?: buildCalibratedBetTarget(latestScanForIme) ?: initialBetButton
         val preEditedValue = AccessibilityController.parseNumericValue(preBetStakeField.primaryText())
-        val stakeAlreadySynced = preEditedValue != null &&
-            abs(preEditedValue - stake) <= config.stakeTolerance
-        val imeOpenBeforeBet = driver.hasImeWindow()
+        val stakeNeedsLog = preEditedValue == null || abs(preEditedValue - stake) > config.stakeTolerance
+        if (stakeNeedsLog) {
+            onLog(LogCategory.STAKE, "Setting stake $formattedStake", "Target bounds ${preBetStakeField.bounds}")
+        }
+        val syncResult = driver.synchronizeStakeField(
+            sourceFunction = "BetSequence.execute.syncStake",
+            fieldTarget = preBetStakeField,
+            expectedValue = stake,
+            formattedStake = formattedStake,
+            tolerance = config.stakeTolerance,
+            preferredBetPanelBounds = preferredBetBounds,
+            fastOnly = false,
+            allowAlreadySyncedWithImeOpen = true
+        )
+        touchTapUsedForStake = syncResult.usedTouchTap
+        if (!syncResult.success) {
+            return abort(
+                stake,
+                syncResult.errorReason ?: "stake could not be set (field shows ${syncResult.readBackText})",
+                LogCategory.ERROR,
+                stakeReadBack = syncResult.readBackText,
+                dismissImeIfOpened = touchTapUsedForStake
+            )
+        }
 
-        if (stakeAlreadySynced &&
-            !imeOpenBeforeBet &&
+        val imeClosedAfterSync = !driver.hasImeWindow()
+        if (syncResult.alreadySynced &&
+            imeClosedAfterSync &&
             latestScanForIme.phase == GamePhase.BETTING_OPEN &&
             preBetBetBtn.isEnabled &&
             preBetBetBtn.isVisible
         ) {
             onLog(LogCategory.STAKE, "Stake already synced at $formattedStake", "Skipping re-edit for instant Bet tap")
-            freshStakeReadBack = preBetStakeField.primaryText()
+            freshStakeReadBack = syncResult.readBackText
             freshBetButton = preBetBetBtn
             usingHandIndex = latestScanForIme.usingHandIndex
         } else {
-            val stakeReadText = if (stakeAlreadySynced) {
-                preBetStakeField.primaryText()
-            } else {
-                onLog(LogCategory.STAKE, "Setting stake $formattedStake", "Target bounds ${preBetStakeField.bounds}")
-                val stakeEntry = driver.setVerifiedNumericField(
-                    fieldBounds = preBetStakeField.bounds,
-                    initialTarget = preBetStakeField,
-                    expectedValue = stake,
-                    formattedText = formattedStake,
-                    tolerance = config.stakeTolerance,
-                    fieldLabel = "stake",
-                    preferredBetPanelBounds = preferredBetBounds
-                )
-                touchTapUsedForStake = stakeEntry.usedTouchTap
-                if (!stakeEntry.success) {
-                    return abort(
-                        stake,
-                        stakeEntry.errorReason ?: "stake could not be set (field shows ${stakeEntry.readBackText})",
-                        LogCategory.ERROR,
-                        stakeReadBack = stakeEntry.readBackText,
-                        dismissImeIfOpened = touchTapUsedForStake
-                    )
-                }
-                stakeEntry.readBackText
-            }
+            val stakeReadText = syncResult.readBackText
 
             if (budgetExpired()) {
                 return abort(stake, "Bet window budget expired before layout settle", LogCategory.SKIP, stakeReadText, dismissImeIfOpened = touchTapUsedForStake)
@@ -362,10 +366,12 @@ class BetSequence(
             return abort(stake, "Bet button already switched to '${freshBetButton.primaryText()}'", LogCategory.SKIP, freshStakeReadBack)
         }
         val tapResult = driver.clickTarget(
-            freshBetButton,
+            target = freshBetButton,
             allowDebounceSkip = true,
             debounceMs = 400L,
-            debounceGroup = "bet"
+            debounceGroup = "bet",
+            sourceFunction = "BetSequence.execute.tapBet",
+            actionType = com.example.service.TouchActionType.BET_TAP
         )
         if (!tapResult.isProceedable) {
             return abort(stake, "Bet tap failed: ${tapResult.reason}", LogCategory.ERROR, freshStakeReadBack)

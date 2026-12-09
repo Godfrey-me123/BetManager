@@ -23,12 +23,21 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import java.util.Calendar
 
+data class AuthoritativeProgression(
+    val currentStake: Double,
+    val consecutiveLosses: Int,
+    val recoveryDeficit: Double,
+    val version: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
 class BetManagerRepository(
     private val context: Context,
     private val dao: BetManagerDao
 ) {
     private val prefs = context.applicationContext
         .getSharedPreferences("betmanager_state", Context.MODE_PRIVATE)
+    private val progressionPrefsLock = Any()
 
     private val _handAutoBetFlow = MutableStateFlow(prefs.getBoolean(KEY_HAND_AUTO_BET, false))
     val handAutoBetFlow: StateFlow<Boolean> = _handAutoBetFlow.asStateFlow()
@@ -212,20 +221,26 @@ class BetManagerRepository(
      * while preserving user settings, strategies, alarm/notification preferences, and overlay positions.
      */
     suspend fun clearSessionData() {
-        prefs.edit()
-            .remove(KEY_CURRENT_STAKE)
-            .remove(KEY_CONSECUTIVE_LOSSES)
-            .remove(KEY_RECOVERY_DEFICIT)
-            .remove(KEY_RECOVERY_OWNER_ID)
-            .remove(KEY_RECOVERY_RULE_DB_ID)
-            .remove(KEY_RECOVERY_OWNER_NAME)
-            .remove(KEY_CONSUMED_TRIGGERS)
-            .remove(KEY_TARGET_BOUNDS)
-            .remove(KEY_HAND_DROP_BOUNDS)
-            .remove(KEY_CASHOUT_TARGET_BOUNDS)
-            .remove(KEY_CASHOUT_HAND_DROP_BOUNDS)
-            .remove(KEY_GAME_SESSION_SNAPSHOT)
-            .commit()
+        synchronized(progressionPrefsLock) {
+            prefs.edit()
+                .remove(KEY_CURRENT_STAKE)
+                .remove(KEY_CURRENT_STAKE_EXACT)
+                .remove(KEY_CONSECUTIVE_LOSSES)
+                .remove(KEY_RECOVERY_DEFICIT)
+                .remove(KEY_RECOVERY_DEFICIT_EXACT)
+                .remove(KEY_PROGRESSION_VERSION)
+                .remove(KEY_PROGRESSION_UPDATED_AT)
+                .remove(KEY_RECOVERY_OWNER_ID)
+                .remove(KEY_RECOVERY_RULE_DB_ID)
+                .remove(KEY_RECOVERY_OWNER_NAME)
+                .remove(KEY_CONSUMED_TRIGGERS)
+                .remove(KEY_TARGET_BOUNDS)
+                .remove(KEY_HAND_DROP_BOUNDS)
+                .remove(KEY_CASHOUT_TARGET_BOUNDS)
+                .remove(KEY_CASHOUT_HAND_DROP_BOUNDS)
+                .remove(KEY_GAME_SESSION_SNAPSHOT)
+                .commit()
+        }
     }
 
     suspend fun clearHistoryData() {
@@ -253,22 +268,77 @@ class BetManagerRepository(
             .apply()
     }
 
-    fun getSavedCurrentStake(defaultBase: Double): Double {
-        val raw = prefs.getFloat(KEY_CURRENT_STAKE, -1f)
-        return if (raw > 0f) com.example.data.engine.StakeCalculator.roundCurrency(raw.toDouble()) else defaultBase
+    /**
+     * Single persisted authoritative progression record for currentStake, consecutiveLosses,
+     * and recoveryDeficit. GameSessionSnapshot and UI state mirror this record.
+     */
+    fun getAuthoritativeProgression(defaultBase: Double): AuthoritativeProgression = synchronized(progressionPrefsLock) {
+        val exactStake = prefs.getString(KEY_CURRENT_STAKE_EXACT, null)?.toDoubleOrNull()
+        val legacyStake = prefs.getFloat(KEY_CURRENT_STAKE, -1f).takeIf { it > 0f }?.toDouble()
+        val resolvedStake = when {
+            exactStake != null && exactStake.isFinite() && exactStake > 0.0 ->
+                com.example.data.engine.StakeCalculator.roundCurrency(exactStake)
+            legacyStake != null && legacyStake.isFinite() && legacyStake > 0.0 ->
+                com.example.data.engine.StakeCalculator.roundCurrency(legacyStake)
+            else -> com.example.data.engine.StakeCalculator.roundCurrency(defaultBase)
+        }
+        val losses = prefs.getInt(KEY_CONSECUTIVE_LOSSES, 0).coerceAtLeast(0)
+        val exactDeficit = prefs.getString(KEY_RECOVERY_DEFICIT_EXACT, null)?.toDoubleOrNull()
+        val legacyDeficit = prefs.getFloat(KEY_RECOVERY_DEFICIT, 0f).takeIf { it > 0f }?.toDouble()
+        val resolvedDeficit = when {
+            exactDeficit != null && exactDeficit.isFinite() && exactDeficit > 0.0 ->
+                com.example.data.engine.StakeCalculator.roundCurrency(exactDeficit)
+            legacyDeficit != null && legacyDeficit.isFinite() && legacyDeficit > 0.0 ->
+                com.example.data.engine.StakeCalculator.roundCurrency(legacyDeficit)
+            else -> 0.0
+        }
+        val version = prefs.getLong(KEY_PROGRESSION_VERSION, 0L)
+        val updatedAtMs = prefs.getLong(KEY_PROGRESSION_UPDATED_AT, 0L)
+        AuthoritativeProgression(
+            currentStake = resolvedStake,
+            consecutiveLosses = losses,
+            recoveryDeficit = resolvedDeficit,
+            version = version,
+            updatedAtMs = updatedAtMs
+        )
     }
 
-    fun getSavedRecoveryDeficit(): Double {
-        val raw = prefs.getFloat(KEY_RECOVERY_DEFICIT, 0f)
-        return if (raw > 0f) com.example.data.engine.StakeCalculator.roundCurrency(raw.toDouble()) else 0.0
+    fun saveAuthoritativeProgression(
+        currentStake: Double,
+        consecutiveLosses: Int,
+        recoveryDeficit: Double = 0.0
+    ): AuthoritativeProgression = synchronized(progressionPrefsLock) {
+        val safeStake = com.example.data.engine.StakeCalculator.roundCurrency(currentStake.coerceAtLeast(0.01))
+        val safeLosses = consecutiveLosses.coerceAtLeast(0)
+        val safeDeficit = com.example.data.engine.StakeCalculator.roundCurrency(recoveryDeficit.coerceAtLeast(0.0))
+        val nextVersion = prefs.getLong(KEY_PROGRESSION_VERSION, 0L) + 1L
+        val nowMs = System.currentTimeMillis()
+        prefs.edit()
+            .putString(KEY_CURRENT_STAKE_EXACT, safeStake.toString())
+            .putFloat(KEY_CURRENT_STAKE, safeStake.toFloat())
+            .putInt(KEY_CONSECUTIVE_LOSSES, safeLosses)
+            .putString(KEY_RECOVERY_DEFICIT_EXACT, safeDeficit.toString())
+            .putFloat(KEY_RECOVERY_DEFICIT, safeDeficit.toFloat())
+            .putLong(KEY_PROGRESSION_VERSION, nextVersion)
+            .putLong(KEY_PROGRESSION_UPDATED_AT, nowMs)
+            .commit()
+        AuthoritativeProgression(
+            currentStake = safeStake,
+            consecutiveLosses = safeLosses,
+            recoveryDeficit = safeDeficit,
+            version = nextVersion,
+            updatedAtMs = nowMs
+        )
     }
+
+    fun getSavedCurrentStake(defaultBase: Double): Double =
+        getAuthoritativeProgression(defaultBase).currentStake
+
+    fun getSavedRecoveryDeficit(): Double =
+        getAuthoritativeProgression(0.01).recoveryDeficit
 
     fun saveSessionProgression(currentStake: Double, consecutiveLosses: Int, recoveryDeficit: Double = 0.0) {
-        prefs.edit()
-            .putFloat(KEY_CURRENT_STAKE, currentStake.toFloat())
-            .putInt(KEY_CONSECUTIVE_LOSSES, consecutiveLosses)
-            .putFloat(KEY_RECOVERY_DEFICIT, recoveryDeficit.toFloat())
-            .apply()
+        saveAuthoritativeProgression(currentStake, consecutiveLosses, recoveryDeficit)
     }
 
     fun saveContinuousRecoveryOwner(ownerId: String?, ruleDbId: Long?, ownerName: String?) {
@@ -292,7 +362,7 @@ class BetManagerRepository(
         return Triple(id, dbId, name)
     }
 
-    fun getConsecutiveLosses(): Int = prefs.getInt(KEY_CONSECUTIVE_LOSSES, 0)
+    fun getConsecutiveLosses(): Int = getAuthoritativeProgression(0.01).consecutiveLosses
 
     fun getConsumedTriggerSignatures(): Set<String> {
         return prefs.getStringSet(KEY_CONSUMED_TRIGGERS, emptySet()) ?: emptySet()
@@ -457,8 +527,12 @@ class BetManagerRepository(
 
     companion object {
         private const val KEY_CURRENT_STAKE = "current_stake"
+        private const val KEY_CURRENT_STAKE_EXACT = "current_stake_exact"
         private const val KEY_CONSECUTIVE_LOSSES = "consecutive_losses"
         private const val KEY_RECOVERY_DEFICIT = "recovery_deficit"
+        private const val KEY_RECOVERY_DEFICIT_EXACT = "recovery_deficit_exact"
+        private const val KEY_PROGRESSION_VERSION = "progression_version"
+        private const val KEY_PROGRESSION_UPDATED_AT = "progression_updated_at"
         private const val KEY_RECOVERY_OWNER_ID = "continuous_recovery_owner_id"
         private const val KEY_RECOVERY_RULE_DB_ID = "continuous_recovery_rule_db_id"
         private const val KEY_RECOVERY_OWNER_NAME = "continuous_recovery_owner_name"

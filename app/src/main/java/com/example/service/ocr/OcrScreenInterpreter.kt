@@ -45,9 +45,13 @@ object OcrScreenInterpreter {
             .filter { !it.text.contains("betmanager", ignoreCase = true) }
         if (lines.isEmpty()) return OcrReading()
 
+        val detectedExitControls = detectOcrExitControls(lines, frame)
+
         // 1. Game region from anchors
         val anchors = lines.filter { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } || isMultiplierLabel(l) }
-        if (anchors.none { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } }) return OcrReading()
+        if (anchors.none { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } }) {
+            return OcrReading(exitControls = detectedExitControls)
+        }
         val region = RectBounds(
             left = 0,
             top = (anchors.minOf { it.bounds.top } - frame.height / 10).coerceAtLeast(0),
@@ -155,8 +159,48 @@ object OcrScreenInterpreter {
             autoCashOutState = acoState,
             autoCashOutTarget = acoTarget,
             cashedOutMultiplier = cashed,
-            payout = payout
+            payout = payout,
+            exitControls = detectedExitControls
         )
+    }
+
+    private fun detectOcrExitControls(lines: List<OcrLine>, frame: OcrFrame): List<com.example.service.UiTarget> {
+        val out = mutableListOf<com.example.service.UiTarget>()
+        lines.forEachIndexed { idx, line ->
+            val trimmed = line.text.trim()
+            val lower = trimmed.lowercase()
+            val mentionsGameTerms = lower.contains("bet") ||
+                lower.contains("cash") ||
+                lower.contains("auto") ||
+                lower.contains("cancel") ||
+                lower.contains("stake") ||
+                lower.contains("tzs")
+            val isExplicitExit = !mentionsGameTerms &&
+                com.example.service.AccessibilityController.isExitControlText(trimmed)
+            val inBottomLeft = frame.width > 0 && frame.height > 0 &&
+                line.bounds.centerX <= frame.width * 0.16f &&
+                line.bounds.centerY >= frame.height * 0.85f &&
+                line.bounds.width <= frame.width * 0.16f &&
+                line.bounds.height <= frame.height * 0.10f
+            val isAmbiguousBottomLeftClose = inBottomLeft &&
+                !mentionsGameTerms &&
+                !Regex("^\\d+(?:[.,]\\d+)?\\s*x?$", RegexOption.IGNORE_CASE).matches(trimmed) &&
+                lower in setOf("<", "<<", "<-", "←", "‹", "«")
+            if (isExplicitExit || isAmbiguousBottomLeftClose) {
+                out += com.example.service.UiTarget(
+                    nodeId = "ocr_exit_$idx",
+                    bounds = line.bounds,
+                    text = trimmed,
+                    contentDescription = "OCR detected exit control",
+                    viewId = "ocr_exit_control",
+                    className = "OcrExitControl",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            }
+        }
+        return out
     }
 
     private fun isMultiplierLabel(l: OcrLine) = OcrNumberParser.parseMultiplierLabel(l.text) != null

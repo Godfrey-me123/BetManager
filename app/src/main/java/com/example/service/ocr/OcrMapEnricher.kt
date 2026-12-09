@@ -33,11 +33,37 @@ class OcrMapEnricher(
         val repeated = before != null && (frame.capturedAtMs - prevAtMs) in 0..repeatWindowMs
         prev = cur
         prevAtMs = frame.capturedAtMs
-        if (cur.isEmpty) return map
-
+        var m = map
         val used = mutableListOf<String>()
         val conflicts = mutableListOf<String>()
-        var m = map
+        if (m.viewportBounds == null && frame.width > 0 && frame.height > 0) {
+            m = m.copy(viewportBounds = com.example.service.RectBounds(0, 0, frame.width, frame.height))
+        }
+        if (cur.exitControls.isNotEmpty()) {
+            val protectedGameBounds = listOfNotNull(
+                m.betButton,
+                m.cancelButton,
+                m.cashOutButton,
+                m.stakeField,
+                m.stakeMinusButton,
+                m.stakePlusButton,
+                m.autoCashOutSwitchTarget,
+                m.autoCashOutTargetField
+            ).map { it.bounds }.filter { !it.isEmpty }
+            val filteredExits = cur.exitControls.filter { exit ->
+                protectedGameBounds.none { it.overlaps(exit.bounds) }
+            }
+            if (filteredExits.isNotEmpty()) {
+                val mergedExits = (m.exitControlTargets + filteredExits).distinctBy {
+                    "${it.primaryText().lowercase()}|${it.bounds.left},${it.bounds.top},${it.bounds.right},${it.bounds.bottom}"
+                }
+                m = m.copy(exitControlTargets = mergedExits)
+                used += "exitControls"
+            }
+        }
+        if (cur.gameRegion == null) {
+            return if (used.isEmpty()) m else m.copy(ocrEvidence = OcrEvidenceSummary(frame.capturedAtMs, used, conflicts))
+        }
 
         fun <T> same(a: Evidence<T>?, b: Evidence<T>?, eq: (T, T) -> Boolean) =
             repeated && a != null && b != null && eq(a.value, b.value)

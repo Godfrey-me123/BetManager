@@ -19,6 +19,56 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
+enum class TouchActionType {
+    BET_TAP,
+    CASHOUT_TAP,
+    FIELD_FOCUS_TAP,
+    AUTO_CASHOUT_CONTROL,
+    RECOVERY_NAV_TAP,
+    KEYBOARD_DISMISS_BACK,
+    DIRECT_COORDINATE_TAP,
+    NODE_CLICK
+}
+
+enum class TouchAuditDecision {
+    ACCEPTED,
+    DISPATCHED,
+    REJECTED_EXIT_GUARD,
+    SKIPPED_DEBOUNCE,
+    FAILED
+}
+
+data class TouchAuditEvent(
+    val timestampMs: Long,
+    val sourceFunction: String,
+    val actionType: TouchActionType,
+    val decision: TouchAuditDecision,
+    val reason: String,
+    val targetText: String = "",
+    val targetContentDescription: String = "",
+    val targetViewId: String = "",
+    val targetBounds: RectBounds? = null,
+    val tapX: Float? = null,
+    val tapY: Float? = null,
+    val packageName: String = "",
+    val gameName: String = "",
+    val sessionActive: Boolean = false
+) {
+    fun toLogSummary(): String =
+        "TOUCH_${decision.name} [${actionType.name}] ($sourceFunction)"
+
+    fun toLogDetails(): String =
+        "ts=$timestampMs pkg=${packageName.ifBlank { "-" }} game=${gameName.ifBlank { "-" }} " +
+            "session=$sessionActive tap=(${tapX?.toInt() ?: -1},${tapY?.toInt() ?: -1}) " +
+            "text='${targetText}' desc='${targetContentDescription}' id='${targetViewId}' " +
+            "bounds=${targetBounds ?: "none"} reason=$reason"
+}
+
+data class TouchSafetyResult(
+    val allowed: Boolean,
+    val reason: String
+)
+
 enum class ClickOutcome {
     CLICKED_NODE,
     TAPPED_GESTURE,
@@ -43,6 +93,15 @@ data class ClickResult(
 
 data class FieldEntryResult(
     val success: Boolean,
+    val readBackText: String = "",
+    val readBackValue: Double? = null,
+    val errorReason: String? = null,
+    val usedTouchTap: Boolean = false
+)
+
+data class StakeSyncResult(
+    val success: Boolean,
+    val alreadySynced: Boolean = false,
     val readBackText: String = "",
     val readBackValue: Double? = null,
     val errorReason: String? = null,
@@ -401,12 +460,207 @@ class AndroidAccessibilityPlatform(
  * The ONLY class that performs taps, clicks, focus, and text entry (Section 2).
  */
 class AutoTouchDriver(
-    private val platform: DriverPlatform
+    private val platform: DriverPlatform,
+    var screenContextProvider: (() -> ScreenMap?)? = null,
+    var sessionContextProvider: (() -> Pair<String, Boolean>)? = null,
+    var onTouchAudit: ((TouchAuditEvent) -> Unit)? = null
 ) {
     private data class TapStamp(val x: Float, val y: Float, val timeMs: Long)
     private val tapLock = Any()
+    private val auditLock = Any()
     private val lastTapByGroup = mutableMapOf<String, TapStamp>()
     private val gestureMutex = kotlinx.coroutines.sync.Mutex()
+    private val fieldSyncMutex = kotlinx.coroutines.sync.Mutex()
+    private val recentAuditEvents = ArrayDeque<TouchAuditEvent>()
+
+    @Volatile
+    var lastScreenContext: ScreenMap? = null
+
+    fun getRecentTouchAudits(): List<TouchAuditEvent> = synchronized(auditLock) {
+        recentAuditEvents.toList()
+    }
+
+    private fun resolveCurrentScreen(allowFallbackScan: Boolean): ScreenMap? {
+        return screenContextProvider?.invoke()
+            ?: lastScreenContext
+            ?: if (allowFallbackScan) runCatching { platform.scanScreen() }.getOrNull() else null
+    }
+
+    private fun recordAuditEvent(
+        sourceFunction: String,
+        actionType: TouchActionType,
+        decision: TouchAuditDecision,
+        reason: String,
+        target: UiTarget?,
+        tapX: Float?,
+        tapY: Float?,
+        screen: ScreenMap?
+    ) {
+        val (sessionGame, sessionActive) = sessionContextProvider?.invoke() ?: ("" to false)
+        val resolvedGame = sessionGame.ifBlank { screen?.gameName.orEmpty() }
+        val event = TouchAuditEvent(
+            timestampMs = platform.currentTimeMs(),
+            sourceFunction = sourceFunction,
+            actionType = actionType,
+            decision = decision,
+            reason = reason,
+            targetText = target?.text.orEmpty(),
+            targetContentDescription = target?.contentDescription.orEmpty(),
+            targetViewId = target?.viewId.orEmpty(),
+            targetBounds = target?.bounds,
+            tapX = tapX,
+            tapY = tapY,
+            packageName = screen?.packageName.orEmpty(),
+            gameName = resolvedGame,
+            sessionActive = sessionActive
+        )
+        synchronized(auditLock) {
+            if (recentAuditEvents.size >= 100) {
+                recentAuditEvents.removeFirst()
+            }
+            recentAuditEvents.addLast(event)
+        }
+        onTouchAudit?.invoke(event)
+    }
+
+    private fun rectContainsWithMargin(bounds: RectBounds, x: Float, y: Float, marginPx: Int = 6): Boolean {
+        if (bounds.isEmpty) return false
+        return x >= (bounds.left - marginPx) &&
+            x <= (bounds.right + marginPx) &&
+            y >= (bounds.top - marginPx) &&
+            y <= (bounds.bottom + marginPx)
+    }
+
+    private fun protectedGameControlBounds(screen: ScreenMap?): List<RectBounds> {
+        if (screen == null) return emptyList()
+        return listOfNotNull(
+            screen.betButton,
+            screen.cancelButton,
+            screen.cashOutButton,
+            screen.stakeField,
+            screen.stakeMinusButton,
+            screen.stakePlusButton,
+            screen.autoCashOutSwitchTarget,
+            screen.autoCashOutTargetField
+        ).map { it.bounds }.filter { !it.isEmpty }
+    }
+
+    private fun collectExitZones(screen: ScreenMap?): List<UiTarget> {
+        if (screen == null) return emptyList()
+        val vp = screen.viewportBounds
+        val gameBounds = protectedGameControlBounds(screen)
+        val combined = mutableListOf<UiTarget>()
+        val seen = mutableSetOf<String>()
+        fun addUnique(t: UiTarget) {
+            if (t.bounds.isEmpty) return
+            if (vp != null && vp.width >= 200 && vp.height >= 200) {
+                val oversized = t.bounds.width > (vp.width * 0.22f) || t.bounds.height > (vp.height * 0.14f)
+                if (oversized) return
+            }
+            if (gameBounds.any { it.overlaps(t.bounds) }) return
+            val key = "${t.bounds.left},${t.bounds.top},${t.bounds.right},${t.bounds.bottom}"
+            if (seen.add(key)) combined += t
+        }
+        screen.exitControlTargets.forEach(::addUnique)
+        screen.clickableTargets
+            .filter { AccessibilityController.isExitControlCandidate(it, vp) }
+            .forEach(::addUnique)
+        return combined
+    }
+
+    /**
+     * Central pre-dispatch automated-click safety guard.
+     * Blocks any automated click/tap/focus targeting X/close/exit/leave/quit/back controls,
+     * clickable wrappers of exit controls, taps whose coordinates hit protected exit bounds,
+     * or unverified coordinates landing in the BetPawa bottom-left exit danger zone.
+     * Never blocks legitimate BET/CASHOUT/stake/auto-cashout taps due to noisy bounding-box overlap.
+     */
+    fun evaluateTouchSafety(
+        actionType: TouchActionType,
+        target: UiTarget?,
+        tapX: Float,
+        tapY: Float,
+        explicitScreen: ScreenMap? = null
+    ): TouchSafetyResult {
+        if (actionType == TouchActionType.KEYBOARD_DISMISS_BACK) {
+            return if (platform.hasImeWindow()) {
+                TouchSafetyResult(true, "IME window visible for keyboard dismiss")
+            } else {
+                TouchSafetyResult(false, "Blocked GLOBAL_ACTION_BACK without active IME window")
+            }
+        }
+
+        val cachedScreen = explicitScreen ?: resolveCurrentScreen(allowFallbackScan = false)
+        val screen = cachedScreen ?: if (target == null || !AccessibilityController.isLegitimateGameActionLabel(target)) {
+            resolveCurrentScreen(allowFallbackScan = true)
+        } else {
+            null
+        }
+        val vp = screen?.viewportBounds
+
+        if (target != null && AccessibilityController.isExitControlCandidate(target, vp)) {
+            val label = target.primaryText().ifBlank { target.viewId }.ifBlank { "exit_control" }
+            return TouchSafetyResult(false, "Blocked automated touch on exit control '$label'")
+        }
+
+        val exitZones = collectExitZones(screen)
+        val isInGameActionType = actionType == TouchActionType.BET_TAP ||
+            actionType == TouchActionType.CASHOUT_TAP ||
+            actionType == TouchActionType.FIELD_FOCUS_TAP ||
+            actionType == TouchActionType.AUTO_CASHOUT_CONTROL
+        val matchesKnownGameControl = target != null && screen != null && (
+            (target.nodeId.isNotBlank() && (
+                target.nodeId == screen.betButton?.nodeId ||
+                    target.nodeId == screen.cancelButton?.nodeId ||
+                    target.nodeId == screen.cashOutButton?.nodeId ||
+                    target.nodeId == screen.stakeField?.nodeId ||
+                    target.nodeId == screen.autoCashOutSwitchTarget?.nodeId ||
+                    target.nodeId == screen.autoCashOutTargetField?.nodeId
+                )) ||
+                target.viewId.startsWith("calibrated")
+            )
+        val isVerifiedInGameAction = isInGameActionType && (
+            target == null ||
+                target.isEditable ||
+                AccessibilityController.isLegitimateGameActionLabel(target) ||
+                matchesKnownGameControl
+            )
+
+        for (zone in exitZones) {
+            val pointHitsZone = rectContainsWithMargin(zone.bounds, tapX, tapY, marginPx = 6)
+            val boundsOverlapZone = target != null && !target.bounds.isEmpty && target.bounds.overlaps(zone.bounds)
+            val block = if (isVerifiedInGameAction) {
+                pointHitsZone
+            } else {
+                pointHitsZone || boundsOverlapZone
+            }
+            if (block) {
+                val zoneLabel = zone.primaryText().ifBlank { zone.viewId }.ifBlank { "exit_control" }
+                return TouchSafetyResult(
+                    false,
+                    "Blocked automated touch overlapping protected exit zone '$zoneLabel' at ${zone.bounds}"
+                )
+            }
+        }
+
+        // Reject uncertain or coordinate-only targets landing inside the compact bottom-left game-exit corner
+        val isVerifiedControl = target != null &&
+            target.nodeId.isNotBlank() &&
+            !target.viewId.startsWith("calibrated") &&
+            (target.isEditable || AccessibilityController.isLegitimateGameActionLabel(target) || matchesKnownGameControl)
+        if (!isVerifiedControl && vp != null && vp.width >= 200 && vp.height >= 200) {
+            val inBottomLeftExitCorner = tapX <= vp.left + vp.width * 0.16f &&
+                tapY >= vp.top + vp.height * 0.84f
+            if (inBottomLeftExitCorner) {
+                return TouchSafetyResult(
+                    false,
+                    "Blocked uncertain touch in bottom-left game-exit corner (${tapX.toInt()},${tapY.toInt()})"
+                )
+            }
+        }
+
+        return TouchSafetyResult(true, "Verified non-exit target")
+    }
 
     fun clearDebounceGroup(group: String = "bet") {
         synchronized(tapLock) {
@@ -434,6 +688,51 @@ class AutoTouchDriver(
 
     fun hasImeWindow(): Boolean = platform.hasImeWindow()
 
+    /** Guarded keyboard-close helper: dispatches GLOBAL_ACTION_BACK ONLY when an IME window is visible. */
+    fun performGlobalBack(sourceFunction: String = "AutoTouchDriver.performGlobalBack"): ClickResult {
+        val screen = resolveCurrentScreen(allowFallbackScan = false)
+        val safety = evaluateTouchSafety(TouchActionType.KEYBOARD_DISMISS_BACK, null, -1f, -1f, screen)
+        if (!safety.allowed) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = safety.reason,
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = screen
+            )
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, safety.reason)
+        }
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+            decision = TouchAuditDecision.ACCEPTED,
+            reason = safety.reason,
+            target = null,
+            tapX = null,
+            tapY = null,
+            screen = screen
+        )
+        val ok = platform.performGlobalBack()
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+            decision = if (ok) TouchAuditDecision.DISPATCHED else TouchAuditDecision.FAILED,
+            reason = if (ok) "Dismissed IME via GLOBAL_ACTION_BACK" else "GLOBAL_ACTION_BACK failed",
+            target = null,
+            tapX = null,
+            tapY = null,
+            screen = screen
+        )
+        return if (ok) {
+            ClickResult(ClickOutcome.CLICKED_NODE, "Dismissed IME via GLOBAL_ACTION_BACK")
+        } else {
+            ClickResult(ClickOutcome.FAILED, "GLOBAL_ACTION_BACK returned false")
+        }
+    }
+
     /** Reopens a previously saved full game URL within the active betting platform package. */
     suspend fun openSavedGameUrl(url: String, packageName: String): Boolean =
         platform.openUrlInPackage(url, packageName)
@@ -448,8 +747,27 @@ class AutoTouchDriver(
         y: Float,
         allowDebounceSkip: Boolean = true,
         debounceMs: Long = 220L,
-        debounceGroup: String = "default"
+        debounceGroup: String = "default",
+        sourceFunction: String = "AutoTouchDriver.tapCoordinates",
+        actionType: TouchActionType = TouchActionType.DIRECT_COORDINATE_TAP,
+        targetHint: UiTarget? = null
     ): ClickResult {
+        val screen = resolveCurrentScreen(allowFallbackScan = true)
+        val safety = evaluateTouchSafety(actionType, targetHint, x, y, screen)
+        if (!safety.allowed) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = safety.reason,
+                target = targetHint,
+                tapX = x,
+                tapY = y,
+                screen = screen
+            )
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, safety.reason)
+        }
+
         val now = platform.currentTimeMs()
         val prevTap = synchronized(tapLock) { lastTapByGroup[debounceGroup] }
         if (allowDebounceSkip &&
@@ -458,8 +776,29 @@ class AutoTouchDriver(
             abs(y - prevTap.y) <= 3f &&
             (now - prevTap.timeMs) < debounceMs
         ) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                reason = "Skipped duplicate same-coordinate tap",
+                target = targetHint,
+                tapX = x,
+                tapY = y,
+                screen = screen
+            )
             return ClickResult(ClickOutcome.SKIPPED_DEBOUNCE, "Skipped duplicate same-coordinate tap")
         }
+
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = actionType,
+            decision = TouchAuditDecision.ACCEPTED,
+            reason = safety.reason,
+            target = targetHint,
+            tapX = x,
+            tapY = y,
+            screen = screen
+        )
         val tapped = gestureMutex.let { m ->
             m.lock()
             try {
@@ -470,8 +809,28 @@ class AutoTouchDriver(
         }
         return if (tapped) {
             recordTap(x, y, platform.currentTimeMs(), debounceGroup)
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.DISPATCHED,
+                reason = "Tapped coordinates (${x.toInt()},${y.toInt()})",
+                target = targetHint,
+                tapX = x,
+                tapY = y,
+                screen = screen
+            )
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped coordinates (${x.toInt()},${y.toInt()})")
         } else {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.FAILED,
+                reason = "Gesture tap cancelled at (${x.toInt()},${y.toInt()})",
+                target = targetHint,
+                tapX = x,
+                tapY = y,
+                screen = screen
+            )
             ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled at (${x.toInt()},${y.toInt()})")
         }
     }
@@ -504,20 +863,42 @@ class AutoTouchDriver(
         target: UiTarget,
         allowDebounceSkip: Boolean = true,
         debounceMs: Long = 220L,
-        debounceGroup: String = "default"
+        debounceGroup: String = "default",
+        sourceFunction: String = "AutoTouchDriver.clickTarget",
+        actionType: TouchActionType = TouchActionType.NODE_CLICK
     ): ClickResult {
+        val screen = resolveCurrentScreen(allowFallbackScan = false)
         if (!target.isVisible) {
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Target not visible", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Target not visible")
         }
         if (!target.isEnabled) {
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Target disabled", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Target disabled")
         }
         if (target.bounds.isEmpty) {
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Target has empty bounds", target, null, null, screen)
             return ClickResult(ClickOutcome.FAILED, "Target has empty bounds")
         }
 
         val cx = target.bounds.centerX
         val cy = target.bounds.centerY
+        val activeScreen = resolveCurrentScreen(allowFallbackScan = true)
+        val safety = evaluateTouchSafety(actionType, target, cx, cy, activeScreen)
+        if (!safety.allowed) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = safety.reason,
+                target = target,
+                tapX = cx,
+                tapY = cy,
+                screen = activeScreen
+            )
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, safety.reason)
+        }
+
         val now = platform.currentTimeMs()
         val prevTap = synchronized(tapLock) { lastTapByGroup[debounceGroup] }
 
@@ -527,8 +908,29 @@ class AutoTouchDriver(
             abs(cy - prevTap.y) <= 3f &&
             (now - prevTap.timeMs) < debounceMs
         ) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = actionType,
+                decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                reason = "Skipped duplicate same-coordinate tap",
+                target = target,
+                tapX = cx,
+                tapY = cy,
+                screen = activeScreen
+            )
             return ClickResult(ClickOutcome.SKIPPED_DEBOUNCE, "Skipped duplicate same-coordinate tap")
         }
+
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = actionType,
+            decision = TouchAuditDecision.ACCEPTED,
+            reason = safety.reason,
+            target = target,
+            tapX = cx,
+            tapY = cy,
+            screen = activeScreen
+        )
 
         if (platform.preferRealTouchGesture) {
             gestureMutex.lock()
@@ -539,17 +941,29 @@ class AutoTouchDriver(
             }
             if (tapped) {
                 recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                    "Tapped center via real touch (${cx.toInt()},${cy.toInt()})",
+                    target, cx, cy, activeScreen
+                )
                 return ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via real touch (${cx.toInt()},${cy.toInt()})")
             }
             if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
                 recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                    "Clicked node fallback",
+                    target, cx, cy, activeScreen
+                )
                 return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node fallback")
             }
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
             return ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
         }
 
         if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
             recordTap(cx, cy, now, debounceGroup)
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.DISPATCHED, "Clicked node", target, cx, cy, activeScreen)
             return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node")
         }
 
@@ -561,8 +975,14 @@ class AutoTouchDriver(
         }
         return if (tapped) {
             recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+            recordAuditEvent(
+                sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                "Tapped center via gesture (${cx.toInt()},${cy.toInt()})",
+                target, cx, cy, activeScreen
+            )
             ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via gesture (${cx.toInt()},${cy.toInt()})")
         } else {
+            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
             ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
         }
     }
@@ -572,20 +992,34 @@ class AutoTouchDriver(
      * through the same shared AutoTouchDriver touch/node infrastructure.
      * Never falls back to blind screen coordinates when a clickable target is missing.
      */
-    suspend fun clickCashOutTarget(target: UiTarget): ClickResult {
+    suspend fun clickCashOutTarget(
+        target: UiTarget,
+        sourceFunction: String = "AutoTouchDriver.clickCashOutTarget"
+    ): ClickResult {
+        val screen = resolveCurrentScreen(allowFallbackScan = false)
         if (!target.isVisible) {
+            recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target not visible", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target not visible")
         }
         if (!target.isEnabled) {
+            recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target disabled", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target disabled")
         }
         if (target.bounds.isEmpty) {
+            recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target has empty bounds", target, null, null, screen)
             return ClickResult(ClickOutcome.FAILED, "Cash Out target has empty bounds")
         }
         if (!target.isClickable && !target.className.contains("Button", ignoreCase = true)) {
+            recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target is not clickable", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target is not clickable")
         }
-        return clickTarget(target, allowDebounceSkip = false, debounceGroup = "cashout")
+        return clickTarget(
+            target = target,
+            allowDebounceSkip = false,
+            debounceGroup = "cashout",
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.CASHOUT_TAP
+        )
     }
 
     /**
@@ -594,17 +1028,31 @@ class AutoTouchDriver(
      */
     suspend fun clickCalibratedCashOut(
         target: UiTarget?,
-        fallbackBounds: RectBounds?
+        fallbackBounds: RectBounds?,
+        sourceFunction: String = "AutoTouchDriver.clickCalibratedCashOut"
     ): ClickResult {
         if (target != null) {
-            return clickCashOutTarget(target)
+            return clickCashOutTarget(target, sourceFunction = sourceFunction)
         }
         if (fallbackBounds != null && !fallbackBounds.isEmpty) {
+            val syntheticCashOutHint = UiTarget(
+                nodeId = "",
+                viewId = "calibrated_cashout_target",
+                bounds = fallbackBounds,
+                text = "Cash Out",
+                contentDescription = "Calibrated Cash Out coordinate",
+                isClickable = true,
+                isEnabled = true,
+                isVisible = true
+            )
             return tapCoordinates(
                 x = fallbackBounds.centerX,
                 y = fallbackBounds.centerY,
                 allowDebounceSkip = false,
-                debounceGroup = "cashout"
+                debounceGroup = "cashout",
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.CASHOUT_TAP,
+                targetHint = syntheticCashOutHint
             )
         }
         return ClickResult(ClickOutcome.FAILED, "No Cash Out button or calibrated Cash Out target")
@@ -639,6 +1087,57 @@ class AutoTouchDriver(
             )
     }
 
+    /**
+     * Single serialized screen stake-field synchronization helper used by BOTH proactive pre-edit
+     * and BetSequence so two systems can never compete to edit the stake input.
+     */
+    suspend fun synchronizeStakeField(
+        sourceFunction: String,
+        fieldTarget: UiTarget,
+        expectedValue: Double,
+        formattedStake: String,
+        tolerance: Double = 0.05,
+        preferredBetPanelBounds: RectBounds? = null,
+        fastOnly: Boolean = false,
+        allowAlreadySyncedWithImeOpen: Boolean = false
+    ): StakeSyncResult {
+        fieldSyncMutex.lock()
+        try {
+            val currentVal = AccessibilityController.parseNumericValue(fieldTarget.primaryText())
+            val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
+            if (valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
+                return StakeSyncResult(
+                    success = true,
+                    alreadySynced = true,
+                    readBackText = fieldTarget.primaryText(),
+                    readBackValue = currentVal,
+                    usedTouchTap = false
+                )
+            }
+            val entry = setVerifiedNumericField(
+                fieldBounds = fieldTarget.bounds,
+                initialTarget = fieldTarget,
+                expectedValue = expectedValue,
+                formattedText = formattedStake,
+                tolerance = tolerance,
+                fieldLabel = "stake",
+                preferredBetPanelBounds = preferredBetPanelBounds,
+                fastOnly = fastOnly,
+                sourceFunction = sourceFunction
+            )
+            return StakeSyncResult(
+                success = entry.success,
+                alreadySynced = false,
+                readBackText = entry.readBackText,
+                readBackValue = entry.readBackValue,
+                errorReason = entry.errorReason,
+                usedTouchTap = entry.usedTouchTap
+            )
+        } finally {
+            fieldSyncMutex.unlock()
+        }
+    }
+
     suspend fun setVerifiedNumericField(
         fieldBounds: RectBounds,
         initialTarget: UiTarget,
@@ -647,8 +1146,28 @@ class AutoTouchDriver(
         tolerance: Double = 0.05,
         fieldLabel: String = "stake",
         preferredBetPanelBounds: RectBounds? = null,
-        fastOnly: Boolean = false
+        fastOnly: Boolean = false,
+        sourceFunction: String = "AutoTouchDriver.setVerifiedNumericField"
     ): FieldEntryResult {
+        val safety = evaluateTouchSafety(
+            actionType = TouchActionType.FIELD_FOCUS_TAP,
+            target = initialTarget,
+            tapX = initialTarget.bounds.centerX,
+            tapY = initialTarget.bounds.centerY
+        )
+        if (!safety.allowed) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.FIELD_FOCUS_TAP,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = safety.reason,
+                target = initialTarget,
+                tapX = initialTarget.bounds.centerX,
+                tapY = initialTarget.bounds.centerY,
+                screen = resolveCurrentScreen(allowFallbackScan = false)
+            )
+            return FieldEntryResult(false, initialTarget.primaryText(), null, safety.reason, usedTouchTap = false)
+        }
         var lastShownText = initialTarget.primaryText()
         val compactWholeText = if (expectedValue % 1.0 == 0.0 && formattedText.contains('.')) {
             expectedValue.toLong().toString()
@@ -724,7 +1243,13 @@ class AutoTouchDriver(
 
         // Touch-focused fallback path (needed when WebView requires a real touch tap to activate JS <input>)
         for (attempt in 1..2) {
-            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false, debounceGroup = "field")
+            val clickRes = clickTarget(
+                target = initialTarget,
+                allowDebounceSkip = false,
+                debounceGroup = "field",
+                sourceFunction = "$sourceFunction.focusTouch",
+                actionType = TouchActionType.FIELD_FOCUS_TAP
+            )
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason, usedTouchTap = true)
             }
@@ -839,14 +1364,21 @@ class AutoTouchDriver(
         expectedValue: Double,
         formattedText: String,
         preferredBetPanelBounds: RectBounds? = null,
-        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null
+        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null,
+        sourceFunction: String = "AutoTouchDriver.setVerifiedAutoCashOutTarget"
     ): FieldEntryResult {
         val scanFn: suspend (RectBounds?) -> ScreenMap = scanWithPanel ?: { bounds ->
             platform.scanScreenWithPanel(bounds)
         }
         val lastShownText = initialTarget.primaryText()
         for (attempt in 1..2) {
-            val clickRes = clickTarget(initialTarget, allowDebounceSkip = false, debounceGroup = "field")
+            val clickRes = clickTarget(
+                target = initialTarget,
+                allowDebounceSkip = false,
+                debounceGroup = "field",
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.AUTO_CASHOUT_CONTROL
+            )
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason)
             }
@@ -905,7 +1437,7 @@ class AutoTouchDriver(
         var imeDismissAttempts = 0
         val imeInitiallyOpen = platform.hasImeWindow()
         if (imeInitiallyOpen) {
-            platform.performGlobalBack()
+            performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
             imeDismissAttempts++
             delay(maxOf(settleIntervalMs, 110L))
         }
@@ -923,7 +1455,7 @@ class AutoTouchDriver(
                 // Never fire a second GLOBAL_ACTION_BACK — Samsung/Android back animations can lag
                 // slightly and a second back exits Chrome/the game to the home screen.
                 if (imeDismissAttempts == 0) {
-                    platform.performGlobalBack()
+                    performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed.retry")
                     imeDismissAttempts++
                 }
                 previousBetBounds = null

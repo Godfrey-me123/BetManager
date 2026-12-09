@@ -38,6 +38,28 @@ class GameSessionRecoveryManager {
         const val LOADING_GRACE_MS = 2_000L
         const val RETRY_COOLDOWN_MS = 1_000L
         const val MAX_RECOVERY_ATTEMPTS = 4
+        const val MAX_TRANSIENT_RECOVERY_ATTEMPTS = 8
+
+        fun cooldownMsForAttempt(attemptCount: Int, isHardError: Boolean): Long {
+            if (attemptCount <= 0) return 0L
+            return if (isHardError) {
+                when (attemptCount) {
+                    1 -> 1_000L
+                    2 -> 2_000L
+                    else -> 2_500L
+                }
+            } else {
+                when (attemptCount) {
+                    1 -> 1_000L
+                    2 -> 2_500L
+                    3 -> 5_000L
+                    4 -> 10_000L
+                    5 -> 15_000L
+                    6 -> 20_000L
+                    else -> 30_000L
+                }
+            }
+        }
 
         private val KNOWN_BRANDS = listOf(
             "betpawa",
@@ -285,7 +307,7 @@ class GameSessionRecoveryManager {
             )
             val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
             val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
-                findMatchingGameTarget(saved, map.clickableTargets) != null
+                findMatchingGameTarget(saved, map.clickableTargets, map) != null
 
             // Fall through into recovery execution unless login or early loading without reopen path requires waiting
             if (screenType == PlatformScreenType.LOGIN_SCREEN || (isLoadingOnly && !hasDirectReopenPath)) {
@@ -332,7 +354,7 @@ class GameSessionRecoveryManager {
             val missingElapsed = if (saved.gameMissingSinceMs > 0L) (eventTimeMs - saved.gameMissingSinceMs).coerceAtLeast(0L) else 0L
             val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
             val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
-                findMatchingGameTarget(saved, map.clickableTargets) != null
+                findMatchingGameTarget(saved, map.clickableTargets, map) != null
             if (saved.recoveryState != GameRecoveryState.RECOVERY_FAILED &&
                 hasDirectReopenPath &&
                 missingElapsed >= LOADING_GRACE_MS
@@ -363,12 +385,14 @@ class GameSessionRecoveryManager {
         }
 
         if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
-            // If platform became healthy again after a prior error/unavailable page, allow resuming recovery once
+            // If platform became healthy again after a prior error/unavailable page or offers a valid game card, allow resuming recovery
             val wasFromError = saved.recoveryStatusMessage.contains("error", ignoreCase = true) ||
                 HARD_ERROR_HINTS.any { saved.recoveryStatusMessage.lowercase(Locale.US).contains(it) }
+            val hasHealthyGameTarget = !isHardError &&
+                findMatchingGameTarget(saved, map.clickableTargets, map) != null
             val recoveredToHealthyPlatform = !isHardError &&
                 (screenType == PlatformScreenType.PLATFORM_HOME || screenType == PlatformScreenType.GAME_LOBBY)
-            if (wasFromError && recoveredToHealthyPlatform) {
+            if ((wasFromError && recoveredToHealthyPlatform) || hasHealthyGameTarget) {
                 val resumed = saved.copy(
                     recoveryState = GameRecoveryState.RECOVERY_PENDING,
                     recoveryStatusMessage = "Recovering previous game",
@@ -400,7 +424,9 @@ class GameSessionRecoveryManager {
         driver: AutoTouchDriver?,
         eventTimeMs: Long
     ): RecoveryEvaluation {
-        if (saved.lastRecoveryAttemptMs > 0L && (eventTimeMs - saved.lastRecoveryAttemptMs) < RETRY_COOLDOWN_MS) {
+        val hardErrorNow = isHardErrorScreen(map)
+        val requiredCooldownMs = cooldownMsForAttempt(saved.recoveryAttemptCount, hardErrorNow)
+        if (saved.lastRecoveryAttemptMs > 0L && (eventTimeMs - saved.lastRecoveryAttemptMs) < requiredCooldownMs) {
             val waitStatus = if (saved.recoveryState == GameRecoveryState.VERIFYING_GAME) {
                 "Verifying game"
             } else {
@@ -416,7 +442,8 @@ class GameSessionRecoveryManager {
             )
         }
 
-        if (saved.recoveryAttemptCount >= MAX_RECOVERY_ATTEMPTS) {
+        val maxAllowedAttempts = if (hardErrorNow) MAX_RECOVERY_ATTEMPTS else MAX_TRANSIENT_RECOVERY_ATTEMPTS
+        if (saved.recoveryAttemptCount >= maxAllowedAttempts) {
             val failed = saved.copy(
                 recoveryState = GameRecoveryState.RECOVERY_FAILED,
                 recoveryStatusMessage = "Recovery unsuccessful — user action required",
@@ -429,7 +456,7 @@ class GameSessionRecoveryManager {
                 blockAutoBet = true,
                 pauseCrashTracking = true,
                 suppressStaleBetClear = true,
-                logMessage = "Game session recovery failed after $MAX_RECOVERY_ATTEMPTS attempts",
+                logMessage = "Game session recovery failed after $maxAllowedAttempts attempts",
                 logCategory = LogCategory.ERROR
             )
         }
@@ -501,9 +528,14 @@ class GameSessionRecoveryManager {
                 driver?.findVisibleClickableTargets().orEmpty()
             }
         }
-        val exactGameTarget = findMatchingGameTarget(saved, targets)
+        val exactGameTarget = findMatchingGameTarget(saved, targets, map)
         if (driver != null && exactGameTarget != null) {
-            val clickRes = driver.clickTarget(exactGameTarget, allowDebounceSkip = false)
+            val clickRes = driver.clickTarget(
+                target = exactGameTarget,
+                allowDebounceSkip = false,
+                sourceFunction = "GameSessionRecoveryManager.attemptReopenStep.gameCard",
+                actionType = com.example.service.TouchActionType.RECOVERY_NAV_TAP
+            )
             if (clickRes.isProceedable) {
                 val reopening = saved.copy(
                     recoveryState = GameRecoveryState.VERIFYING_GAME,
@@ -527,9 +559,14 @@ class GameSessionRecoveryManager {
 
         // Priority 3: Safe section navigation when on an unrelated platform sub-page or wrong game
         if (driver != null && !onLauncher && (screenType == PlatformScreenType.OTHER_PLATFORM_PAGE || screenType == PlatformScreenType.PLATFORM_HOME || wrongGameActive)) {
-            val navTarget = findLobbyNavigationTarget(targets)
+            val navTarget = findLobbyNavigationTarget(targets, map)
             if (navTarget != null) {
-                val clickRes = driver.clickTarget(navTarget, allowDebounceSkip = false)
+                val clickRes = driver.clickTarget(
+                    target = navTarget,
+                    allowDebounceSkip = false,
+                    sourceFunction = "GameSessionRecoveryManager.attemptReopenStep.lobbyNav",
+                    actionType = com.example.service.TouchActionType.RECOVERY_NAV_TAP
+                )
                 if (clickRes.isProceedable) {
                     val navigating = saved.copy(
                         recoveryState = GameRecoveryState.RECOVERY_PENDING,
@@ -552,13 +589,13 @@ class GameSessionRecoveryManager {
             }
         }
 
-        // No safe navigation action succeeded on this scan — record failed attempt and enforce retry cap
+        // No safe navigation action succeeded on this scan — record failed attempt and enforce bounded retry cap
         val nextAttempts = saved.recoveryAttemptCount + 1
-        val exhausted = nextAttempts >= MAX_RECOVERY_ATTEMPTS
+        val exhausted = nextAttempts >= maxAllowedAttempts
         val nextState = if (exhausted) GameRecoveryState.RECOVERY_FAILED else GameRecoveryState.RECOVERY_PENDING
         val nextMsg = if (exhausted) {
             "Recovery unsuccessful — user action required"
-        } else if (isHardErrorScreen(map)) {
+        } else if (hardErrorNow) {
             "Recovering previous game (platform error)"
         } else {
             "Recovering previous game"
@@ -665,7 +702,28 @@ class GameSessionRecoveryManager {
         return false
     }
 
-    fun findMatchingGameTarget(saved: GameSessionSnapshot, targets: List<UiTarget>): UiTarget? {
+    private fun isSafeRecoveryTarget(target: UiTarget, map: ScreenMap?): Boolean {
+        if (!target.isVisible || !target.isEnabled || target.bounds.isEmpty || target.isEditable) return false
+        val viewLower = target.viewId.lowercase(Locale.US)
+        if (viewLower.contains("url_bar") || viewLower.contains("omnibox") || viewLower.contains("address")) {
+            return false
+        }
+        if (AccessibilityController.isExitControlCandidate(target, map?.viewportBounds)) {
+            return false
+        }
+        if (map != null) {
+            if (map.exitControlTargets.any { it.bounds.overlaps(target.bounds) }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fun findMatchingGameTarget(
+        saved: GameSessionSnapshot,
+        targets: List<UiTarget>,
+        map: ScreenMap? = null
+    ): UiTarget? {
         if (targets.isEmpty()) return null
         val targetTitle = saved.gameTitle.trim().lowercase(Locale.US)
         val targetId = saved.gameId.trim().lowercase(Locale.US)
@@ -676,11 +734,7 @@ class GameSessionRecoveryManager {
         val excludedPeers = CONFLICTING_GAME_NAMES.filter { it != targetId && !targetTitle.contains(it) }
 
         val eligible = targets.filter { t ->
-            if (!t.isVisible || !t.isEnabled || t.bounds.isEmpty || t.isEditable) return@filter false
-            val viewLower = t.viewId.lowercase(Locale.US)
-            if (viewLower.contains("url_bar") || viewLower.contains("omnibox") || viewLower.contains("address")) {
-                return@filter false
-            }
+            if (!isSafeRecoveryTarget(t, map)) return@filter false
             val label = t.primaryText().trim()
             val lower = label.lowercase(Locale.US)
             if (lower.isBlank()) return@filter false
@@ -704,13 +758,9 @@ class GameSessionRecoveryManager {
         }
     }
 
-    private fun findLobbyNavigationTarget(targets: List<UiTarget>): UiTarget? {
+    private fun findLobbyNavigationTarget(targets: List<UiTarget>, map: ScreenMap? = null): UiTarget? {
         val navKeywords = listOf("casino", "crash games", "crash", "games", "home", "lobby")
-        val eligible = targets.filter { t ->
-            t.isVisible && t.isEnabled && !t.bounds.isEmpty && !t.isEditable &&
-                !t.viewId.lowercase(Locale.US).contains("url_bar") &&
-                !t.viewId.lowercase(Locale.US).contains("omnibox")
-        }
+        val eligible = targets.filter { t -> isSafeRecoveryTarget(t, map) }
         for (keyword in navKeywords) {
             val exact = eligible.firstOrNull { it.primaryText().trim().equals(keyword, ignoreCase = true) }
             if (exact != null) return exact

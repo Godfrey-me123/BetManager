@@ -1037,13 +1037,14 @@ class BetManagerFixesVerificationTest {
 
             fun betTapCount(): Int = platform.tapCoordinates.count { it.first >= 450f }
 
-            // 1. Baseline & non-signal passive round -> MUST monitor without betting
+            // 1. Baseline & non-signal passive round -> MUST monitor without betting (pre-edits stake to 100.00 early)
             openRound(listOf(3.10, 4.20))
             openRound(listOf(5.40, 3.10, 4.20))
-            assertTrue(platform.setTextHistory.isEmpty())
+            assertEquals(0, betTapCount())
+            assertEquals(listOf("100.00"), platform.setTextHistory)
             assertEquals(100.0, engine.state.value.currentStake, 0.01)
 
-            // 2. Qualifying Signal #1 (1.35x Blue) -> bets 100.00 once
+            // 2. Qualifying Signal #1 (1.35x Blue) -> bets 100.00 once (already pre-edited)
             openRound(listOf(1.35, 5.40, 3.10))
             assertEquals(listOf("100.00"), platform.setTextHistory)
             assertEquals(1, betTapCount())
@@ -1066,18 +1067,18 @@ class BetManagerFixesVerificationTest {
             assertEquals(3, betTapCount())
             assertEquals(listOf("100.00", "200.00"), platform.setTextHistory)
 
-            // 6. Crashes at 2.60x (> 2.00x) with verified cashout banner -> settles WIN, resets to 100.00, resumes monitoring without betting
+            // 6. Crashes at 2.60x (> 2.00x) with verified cashout banner -> settles WIN, resets to 100.00 (pre-edited), resumes monitoring without betting
             openRound(listOf(2.60, 1.22, 1.40), winBanner = 400.0, cashMult = 2.00)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(100.0, engine.state.value.currentStake, 0.01)
             assertEquals(3, betTapCount())
 
-            // Passive round 3.90x -> still monitoring only, no bet placed
+            // Passive round 3.90x -> still monitoring only, no bet placed (already pre-edited to 100.00)
             openRound(listOf(3.90, 2.60, 1.22))
             assertEquals(3, betTapCount())
-            assertEquals(listOf("100.00", "200.00"), platform.setTextHistory)
+            assertEquals(listOf("100.00", "200.00", "100.00"), platform.setTextHistory)
 
-            // 7. Next Signal #3 (1.15x Blue) -> bets base stake 100.00 cleanly
+            // 7. Next Signal #3 (1.15x Blue) -> bets base stake 100.00 cleanly without re-editing
             openRound(listOf(1.15, 3.90, 2.60))
             assertEquals(4, betTapCount())
             assertEquals(listOf("100.00", "200.00", "100.00"), platform.setTextHistory)
