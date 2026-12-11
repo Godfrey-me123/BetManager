@@ -375,4 +375,187 @@ class StakeSynchronizationTest {
             db.close()
         }
     }
+
+    @Test
+    fun `fast set-text edit reaches BET tap under 250ms virtual time and keyboard close uses one post-Back scan under 500ms`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "10.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        // 1) Fast ACTION_SET_TEXT path
+        var fastScans = 0
+        var fastBetAccepted = false
+        val fastPlatform = object : DriverPlatform {
+            override val ownPackageName: String = "com.aistudio.betmanager.rtxpvw"
+            override val preferRealTouchGesture: Boolean = true
+            var currentStakeText: String? = "10.00"
+            var focusedTarget: UiTarget? = stakeTarget
+            val tapTimes = mutableListOf<Long>()
+            override fun currentTimeMs(): Long = testScheduler.currentTime
+            override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap {
+                fastScans++
+                testScheduler.advanceTimeBy(10L)
+                return ScreenMap(
+                    timestampMs = testScheduler.currentTime,
+                    packageName = "com.android.chrome",
+                    phase = GamePhase.BETTING_OPEN,
+                    balance = 5000.0,
+                    stakeField = stakeTarget.copy(text = currentStakeText ?: "10.00"),
+                    betButton = if (fastBetAccepted) null else betTarget,
+                    cancelButton = if (fastBetAccepted) cancelTarget else null
+                )
+            }
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget? = scanScreen().stakeField
+            override fun findFocusedInput(): UiTarget? = focusedTarget
+            override fun hasImeWindow(): Boolean = false
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean {
+                currentStakeText = text
+                focusedTarget = stakeTarget.copy(text = text, isFocused = true)
+                return true
+            }
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+                kotlinx.coroutines.delay(20L)
+                tapTimes += testScheduler.currentTime
+                if (x >= 450f) fastBetAccepted = true
+                return true
+            }
+            override fun performGlobalBack(): Boolean = true
+        }
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val fastSeq = com.example.data.engine.BetSequence(
+            AutoTouchDriver(fastPlatform),
+            ScanScheduler(fastPlatform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }),
+            timeProvider = { testScheduler.currentTime }
+        )
+        val fastRes = fastSeq.execute(
+            config = StrategyConfig(baseStake = 50.0),
+            stake = 50.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = com.example.data.engine.StrategyDecision(true, "Signal", "ok"),
+            signalDetectedAtMs = testScheduler.currentTime,
+            executionRequestedAtMs = testScheduler.currentTime,
+            ownershipAcquiredAtMs = testScheduler.currentTime
+        )
+        assertTrue(fastRes.placed)
+        assertTrue(fastRes.confirmed)
+        assertEquals("Fast path should run only PRE_BET_S2 + CONFIRM_S3 scans", 2, fastScans)
+        assertTrue("Fast path signalToTapTotalMs (${fastRes.timings.signalToTapTotalMs}ms) must be < 250ms", fastRes.timings.signalToTapTotalMs < 250L)
+
+        // 2) Keyboard-open fallback path: touch opens IME, Back dismisses IME, ONE post-Back scan + verifyStakeImmediatelyBeforeTap -> tap
+        var kbScans = 0
+        var kbBetAccepted = false
+        var kbIme = false
+        var setTextCalls = 0
+        var backCalls = 0
+        val kbPlatform = object : DriverPlatform {
+            override val ownPackageName: String = "com.aistudio.betmanager.rtxpvw"
+            override val preferRealTouchGesture: Boolean = true
+            var currentStakeText: String? = "10.00"
+            var focusedTarget: UiTarget? = stakeTarget
+            override fun currentTimeMs(): Long = testScheduler.currentTime
+            override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap {
+                kbScans++
+                testScheduler.advanceTimeBy(15L)
+                return ScreenMap(
+                    timestampMs = testScheduler.currentTime,
+                    packageName = "com.android.chrome",
+                    phase = GamePhase.BETTING_OPEN,
+                    balance = 5000.0,
+                    hasImeWindow = kbIme,
+                    stakeField = stakeTarget.copy(text = currentStakeText ?: "10.00"),
+                    betButton = if (kbBetAccepted) null else betTarget,
+                    cancelButton = if (kbBetAccepted) cancelTarget else null
+                )
+            }
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget? = scanScreen().stakeField
+            override fun findFocusedInput(): UiTarget? = focusedTarget
+            override fun hasImeWindow(): Boolean = kbIme
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean {
+                setTextCalls++
+                if (setTextCalls == 1) return false // Force touch fallback -> opens keyboard
+                currentStakeText = text
+                focusedTarget = stakeTarget.copy(text = text, isFocused = true)
+                return true
+            }
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+                kotlinx.coroutines.delay(20L)
+                if (x < 450f) {
+                    kbIme = true
+                } else {
+                    kbBetAccepted = true
+                }
+                return true
+            }
+            override fun performGlobalBack(): Boolean {
+                backCalls++
+                kbIme = false
+                return true
+            }
+        }
+        val kbSeq = com.example.data.engine.BetSequence(
+            AutoTouchDriver(kbPlatform),
+            ScanScheduler(kbPlatform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }),
+            timeProvider = { testScheduler.currentTime }
+        )
+        val kbRes = kbSeq.execute(
+            config = StrategyConfig(baseStake = 50.0),
+            stake = 50.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = com.example.data.engine.StrategyDecision(true, "Signal", "ok"),
+            signalDetectedAtMs = testScheduler.currentTime,
+            executionRequestedAtMs = testScheduler.currentTime,
+            ownershipAcquiredAtMs = testScheduler.currentTime
+        )
+        assertTrue(kbRes.placed)
+        assertTrue(kbRes.confirmed)
+        assertEquals("Should fire Back once to close IME", 1, backCalls)
+        assertEquals("Keyboard-close path should use PRE_BET_S2 + 1 post-Back scan + CONFIRM_S3 = 3 scans", 3, kbScans)
+        val postSyncToTapMs = kbRes.timings.betTapDispatchedAtMs - kbRes.timings.stakeSyncCompletedAtMs
+        assertTrue("Post-keyboard-close to BET tap (${postSyncToTapMs}ms) must be < 500ms", postSyncToTapMs < 500L)
+        assertTrue("Full keyboard-fallback signalToTapTotalMs (${kbRes.timings.signalToTapTotalMs}ms) must be < 500ms", kbRes.timings.signalToTapTotalMs < 500L)
+
+        // 3) Verify 150ms Bet debounce guard still blocks duplicate taps inside the debounce window
+        val debounceDriver = AutoTouchDriver(fastPlatform)
+        val firstTap = debounceDriver.clickTarget(
+            target = betTarget,
+            debounceMs = 150L,
+            debounceGroup = "bet",
+            sourceFunction = "BetSequence.execute.tapBet",
+            actionType = com.example.service.TouchActionType.BET_TAP
+        )
+        testScheduler.advanceTimeBy(50L)
+        val duplicateWithinWindow = debounceDriver.clickTarget(
+            target = betTarget,
+            debounceMs = 150L,
+            debounceGroup = "bet",
+            sourceFunction = "BetSequence.execute.tapBet",
+            actionType = com.example.service.TouchActionType.BET_TAP
+        )
+        assertTrue("First Bet tap should succeed", firstTap.isDispatched)
+        assertEquals(
+            "Duplicate Bet tap within 150ms debounce window must be blocked",
+            com.example.service.ClickOutcome.SKIPPED_DEBOUNCE,
+            duplicateWithinWindow.outcome
+        )
+        assertFalse("Duplicate Bet tap must not dispatch", duplicateWithinWindow.isDispatched)
+        testScheduler.advanceTimeBy(120L)
+        val afterDebounceWindow = debounceDriver.clickTarget(
+            target = betTarget,
+            debounceMs = 150L,
+            debounceGroup = "bet",
+            sourceFunction = "BetSequence.execute.tapBet",
+            actionType = com.example.service.TouchActionType.BET_TAP
+        )
+        assertTrue("Bet tap after 150ms debounce window should succeed", afterDebounceWindow.isDispatched)
+    }
 }

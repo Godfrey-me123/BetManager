@@ -18,6 +18,7 @@ import com.example.data.model.PatternOccurrenceRecord
 import com.example.data.model.RoundRecord
 import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyRule
+import com.example.data.model.TargetObservationCycleEntity
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -192,4 +193,16 @@ interface BetManagerDao {
 
     @Query("UPDATE notification_history SET interactionStatus = :status WHERE id = :id")
     suspend fun updateNotificationInteractionStatus(id: Long, status: NotificationInteractionStatus)
+
+    @Query("SELECT * FROM target_observation_cycles ORDER BY startTimestampMs DESC, id DESC LIMIT 200")
+    fun observeTargetObservationCycles(): Flow<List<TargetObservationCycleEntity>>
+
+    @Query("SELECT * FROM target_observation_cycles ORDER BY startTimestampMs DESC, id DESC LIMIT 200")
+    suspend fun getTargetObservationCycles(): List<TargetObservationCycleEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTargetObservationCycle(cycle: TargetObservationCycleEntity): Long
+
+    @Query("DELETE FROM target_observation_cycles")
+    suspend fun clearTargetObservationCycles()
 }

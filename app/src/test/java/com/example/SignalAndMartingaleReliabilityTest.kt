@@ -555,6 +555,7 @@ class SignalAndMartingaleReliabilityTest {
             assertEquals(80.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
             assertEquals(60.0, engine.state.value.recoveryDeficit, 0.01)
+            assertEquals(-60.0, repo.getTodayProfit(), 0.01)
 
             // Missed tap (Bet button temporarily disabled before tap) -> MUST NOT reset or advance recovery!
             betBtnEnabled = false
@@ -632,9 +633,9 @@ class SignalAndMartingaleReliabilityTest {
             testScheduler.advanceUntilIdle()
             assertEquals("Recovery stake MUST NOT reset before balance payout is reflected", 80.0, engine.state.value.currentStake, 0.01)
             assertEquals("Loss count MUST NOT reset before payout verification", 2, engine.state.value.consecutiveLosses)
-            assertEquals("Profit must not reflect unverified win", -60.0, repo.getTodayProfit(), 0.01)
+            assertEquals("Profit must not reflect unverified win (and prior session rounds were cleared on normal Start)", 0.0, repo.getTodayProfit(), 0.01)
 
-            // Next scan reflects the genuine payout (+160 on 80 stake -> balance 4860 + 160 = 5020, net +80 recovers 60 deficit -> +20 profit)
+            // Next scan reflects the genuine payout (+160 on 80 stake -> balance 4860 + 160 = 5020, net +80 recovers 60 deficit -> +20 net across both sessions)
             testScheduler.advanceTimeBy(600L)
             currentPhase = GamePhase.BETTING_OPEN
             currentBalance = 5020.0
@@ -644,11 +645,11 @@ class SignalAndMartingaleReliabilityTest {
             assertEquals("Verified payout must reset Martingale to base stake", 20.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
             assertEquals(0.0, engine.state.value.recoveryDeficit, 0.01)
-            assertEquals("Today profit must reflect exact -20 -40 +80 = +20", 20.0, repo.getTodayProfit(), 0.01)
+            assertEquals("Current started session profit must reflect exact +80 win", 80.0, repo.getTodayProfit(), 0.01)
 
             val history = repo.getRecentRounds()
-            assertEquals(3, history.count { it.won != null })
-            assertEquals(2, history.count { it.won == false })
+            assertEquals(1, history.count { it.won != null })
+            assertEquals(0, history.count { it.won == false })
             assertEquals(1, history.count { it.won == true })
 
             engine.stopForExit()

@@ -536,17 +536,15 @@ class BetManagerFixesVerificationTest {
             // Separate Game Exit Alarm MUST ring even though highPriorityAlarmEnabled=false & snoozed!
             assertTrue("Exit alarm must ring when out of game in platform", AlarmAudioController.isAlarmRinging.value)
             assertTrue(engine.state.value.isAlarmActive)
-            assertTrue(engine.state.value.activeAlarmTitle.orEmpty().contains("Exited Game Screen"))
+            assertTrue(engine.state.value.activeAlarmTitle.orEmpty().contains("Left game screen"))
 
-            // And GameSessionRecoveryManager must still track GAME_MISSING -> RECOVERY_PENDING cleanly
+            // And GameSessionRecoveryManager passively stays GAME_MISSING without opening URLs or forcing return
             assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             testScheduler.advanceTimeBy(1000L)
             engine.handleScreenEvent(currentMap.copy(timestampMs = testScheduler.currentTime))
             testScheduler.advanceUntilIdle()
-            assertTrue(
-                "Recovery must continue fetching the game uninterrupted",
-                platform.openUrlCalls.isNotEmpty() || engine.state.value.recoveryState.isInRecoveryFlow
-            )
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+            assertTrue("Engine must never relaunch URLs automatically", platform.openUrlCalls.isEmpty())
 
             // Returning back to Aviator cleanly silences the exit alarm automatically
             currentMap = ScreenMap(

@@ -76,6 +76,7 @@ fun BetManagerRoot(
     val selectedPatternGameId by viewModel.selectedPatternGameId.collectAsStateWithLifecycle()
     val lastFiveResults by viewModel.lastFiveResults.collectAsStateWithLifecycle()
     val todayProfit by viewModel.todayProfit.collectAsStateWithLifecycle()
+    val targetObservationCycles by viewModel.targetObservationCycles.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val keepScreenAwake by viewModel.keepScreenAwake.collectAsStateWithLifecycle()
     val alarmHighSignalEnabled by viewModel.alarmHighSignalEnabled.collectAsStateWithLifecycle()
@@ -205,7 +206,8 @@ fun BetManagerRoot(
                             agentExplanation = agentExplanation,
                             selectedGameId = selectedPatternGameId,
                             onSelectGameId = viewModel::selectPatternGameId,
-                            engineState = engineState
+                            engineState = engineState,
+                            targetObservationCycles = targetObservationCycles
                         )
                     }
                     composable(BetManagerTab.SETTINGS.route) {

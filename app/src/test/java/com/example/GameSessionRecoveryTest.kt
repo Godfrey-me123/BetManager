@@ -204,10 +204,10 @@ class GameSessionRecoveryTest {
     }
 
     // ------------------------------------------------------------------
-    // Test 1 — Accidental game exit (to platform homepage -> reopens same game)
+    // Test 1 — Accidental game exit (pauses passively, never opens URLs/cards, resumes on manual return)
     // ------------------------------------------------------------------
     @Test
-    fun `test 1 accidental game exit to platform homepage detects missing game and reopens same game`() = runTest {
+    fun `test 1 accidental game exit to platform homepage pauses passively and resumes when user returns`() = runTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -218,12 +218,6 @@ class GameSessionRecoveryTest {
             repo.saveConfig(StrategyConfig(baseStake = 5.0, bettingMode = BettingMode.USE_STRATEGY_RULES, scanHeartbeatMs = 60_000L).normalized())
 
             val platform = FakeRecoveryPlatform(clockMs = { testScheduler.currentTime })
-            var reopenCompleted = false
-            platform.onOpenUrlHook = { url, _ ->
-                if (url.contains("aviator", ignoreCase = true)) {
-                    reopenCompleted = true
-                }
-            }
             platform.currentScreen = gameSnapshot(testScheduler.currentTime)
 
             val scheduler = ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime })
@@ -240,7 +234,7 @@ class GameSessionRecoveryTest {
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
             assertEquals("https://www.betpawa.co.tz/aviator", engine.currentSessionSnapshot()?.fullGameUrl)
 
-            // User exits game back to BetPawa homepage (1st missing scan -> GAME_MISSING)
+            // User exits game back to BetPawa homepage -> GAME_MISSING passively, ZERO URL launches or clicks
             val homepage = ScreenMap(
                 timestampMs = testScheduler.currentTime + 1000L,
                 packageName = "com.android.chrome",
@@ -260,35 +254,27 @@ class GameSessionRecoveryTest {
             emitScreen(engine, platform, homepage)
             runCurrent()
             assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
-            assertEquals("Game screen lost", engine.state.value.statusLine)
+            assertEquals("Left game screen - Aviator", engine.state.value.statusLine)
             assertTrue(platform.openedUrls.isEmpty())
+            assertTrue(platform.clickedNodes.isEmpty())
 
-            // Confirmed missing after confirmation window -> triggers reopen of saved Aviator game
+            // Even after time passes on homepage, never launches URLs or taps game cards
             testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, homepage)
             runCurrent()
-            assertTrue(reopenCompleted)
-            assertEquals(listOf("https://www.betpawa.co.tz/aviator" to "com.android.chrome"), platform.openedUrls)
-            assertEquals(GameRecoveryState.VERIFYING_GAME, engine.state.value.recoveryState)
-            assertEquals("Reopening selected game", engine.state.value.statusLine)
+            assertTrue(platform.openedUrls.isEmpty())
+            assertTrue(platform.clickedNodes.isEmpty())
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+            assertEquals("https://www.betpawa.co.tz/aviator", repo.getGameSessionSnapshot()?.fullGameUrl)
 
-            // Reopened game finishes loading -> verified and restored
+            // User returns manually to Aviator -> SESSION_ACTIVE and auto-bet unblocks
             testScheduler.advanceTimeBy(2000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
             runCurrent()
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
-            assertEquals("Game recovered", engine.state.value.statusLine)
-
-            // Also verify node-tile fallback works when URL launch is unavailable (never picks "Aviator 2")
-            platform.urlLaunchEnabled = false
-            platform.openedUrls.clear()
-            testScheduler.advanceTimeBy(3000L)
-            emitScreen(engine, platform, homepage)
-            runCurrent()
-            testScheduler.advanceTimeBy(1500L)
-            emitScreen(engine, platform, homepage)
-            runCurrent()
-            assertEquals(listOf("tile_aviator"), platform.clickedNodes)
+            assertEquals("Session resumed", engine.state.value.statusLine)
+            assertTrue(platform.openedUrls.isEmpty())
+            assertTrue(platform.clickedNodes.isEmpty())
 
             engine.stopForExit()
             runCurrent()
@@ -298,10 +284,10 @@ class GameSessionRecoveryTest {
     }
 
     // ------------------------------------------------------------------
-    // Test 2 — Navigation within platform (confirms missing before activating)
+    // Test 2 — Navigation within platform (pauses passively on GAME_MISSING, zero clicks)
     // ------------------------------------------------------------------
     @Test
-    fun `test 2 navigation within platform activates recovery only after confirmation and ignores transient loading`() = runTest {
+    fun `test 2 navigation within platform pauses passively on GAME_MISSING without clicking navigation tabs`() = runTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -351,7 +337,7 @@ class GameSessionRecoveryTest {
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
             assertTrue(platform.clickedNodes.isEmpty())
 
-            // Now navigate to Promotions section within BetPawa: 1st scan must only mark GAME_MISSING
+            // Navigate to Promotions section within BetPawa -> remains passively in GAME_MISSING with zero clicks/URL launches
             val promoPage = ScreenMap(
                 timestampMs = testScheduler.currentTime + 1000L,
                 packageName = "com.android.chrome",
@@ -370,19 +356,11 @@ class GameSessionRecoveryTest {
             assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             assertTrue(platform.clickedNodes.isEmpty())
 
-            // Too early (<1200ms) -> still waiting for confirmation
-            testScheduler.advanceTimeBy(500L)
+            testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, promoPage)
             runCurrent()
             assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
-            assertTrue(platform.clickedNodes.isEmpty())
-
-            // Past confirmation window -> now activates recovery navigation
-            testScheduler.advanceTimeBy(1000L)
-            emitScreen(engine, platform, promoPage)
-            runCurrent()
-            assertEquals(listOf("tab_casino"), platform.clickedNodes)
-            assertEquals(GameRecoveryState.RECOVERY_PENDING, engine.state.value.recoveryState)
+            assertTrue("Must never click tab_casino or open URLs", platform.clickedNodes.isEmpty() && platform.openedUrls.isEmpty())
 
             engine.stopForExit()
             runCurrent()
@@ -442,7 +420,7 @@ class GameSessionRecoveryTest {
                 emitScreen(engine, platform, loginScreen)
                 runCurrent()
             }
-            assertEquals(GameRecoveryState.RECOVERY_PENDING, engine.state.value.recoveryState)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             assertEquals("Waiting for login", engine.state.value.statusLine)
             assertTrue("Must never click login or navigate while waiting for auth", platform.clickedNodes.isEmpty())
             assertTrue("Must never launch URLs during login", platform.openedUrls.isEmpty())
@@ -454,7 +432,7 @@ class GameSessionRecoveryTest {
             assertEquals("https://www.betpawa.co.tz/aviator", savedSnap?.fullGameUrl)
             assertEquals(0, savedSnap?.recoveryAttemptCount)
 
-            // User finishes logging in -> lands on platform homepage -> automatic reopening immediately resumes!
+            // User finishes logging in -> lands on platform homepage -> waits passively with ZERO auto-launches until user opens game
             testScheduler.advanceTimeBy(2000L)
             emitScreen(
                 engine,
@@ -471,8 +449,15 @@ class GameSessionRecoveryTest {
                 )
             )
             runCurrent()
-            assertEquals(listOf("https://www.betpawa.co.tz/aviator" to "com.android.chrome"), platform.openedUrls)
-            assertEquals(GameRecoveryState.VERIFYING_GAME, engine.state.value.recoveryState)
+            assertTrue(platform.openedUrls.isEmpty())
+            assertTrue(platform.clickedNodes.isEmpty())
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+
+            // User manually returns to Aviator -> SESSION_ACTIVE resumes cleanly
+            testScheduler.advanceTimeBy(1500L)
+            emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
+            runCurrent()
+            assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
 
             engine.stopForExit()
             runCurrent()
@@ -568,17 +553,18 @@ class GameSessionRecoveryTest {
             testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, homepage)
             runCurrent()
-            assertEquals(GameRecoveryState.VERIFYING_GAME, engine.state.value.recoveryState)
-            // Progression MUST remain untouched while recovering
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+            assertTrue(platform.openedUrls.isEmpty())
+            // Progression MUST remain untouched while left off game
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
 
-            // Game reopens on high crash 3.50x (no bet on reopen confirmation scan)
+            // User returns manually on high crash 3.50x -> SESSION_ACTIVE and auto-bet unblocked (high crash 3.50x does not match Blue)
             testScheduler.advanceTimeBy(2000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(3.50, 1.35, 1.20), phase = GamePhase.BETTING_OPEN, stakeText = "20.00"))
             runCurrent()
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
-            assertEquals("Game recovered", engine.state.value.statusLine)
+            assertEquals("Session resumed", engine.state.value.statusLine)
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(2, engine.state.value.consecutiveLosses)
             assertEquals(2, platform.clickedNodes.count { it == "bet_btn" })
@@ -769,8 +755,31 @@ class GameSessionRecoveryTest {
             testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, home)
             runCurrent()
-            assertEquals(GameRecoveryState.VERIFYING_GAME, engine.state.value.recoveryState)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+            assertTrue(platform.openedUrls.isEmpty())
 
+            // Re-enter into CRASHED win-banner scan -> settles Case B ONCE without any duplicate settlement
+            testScheduler.advanceTimeBy(2000L)
+            emitScreen(
+                engine,
+                platform,
+                gameSnapshot(
+                    testScheduler.currentTime,
+                    ribbon = listOf(3.40, 2.80, 2.20),
+                    phase = GamePhase.CRASHED,
+                    hasCancel = false,
+                    winBanner = 20.0,
+                    cashedOutMult = 2.0,
+                    stakeText = "10.00"
+                )
+            )
+            runCurrent()
+            assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+            assertEquals(20.0, repo.getTodayProfit(), 0.01)
+            assertEquals(2, repo.getRecentRounds().count { it.won != null })
+            assertEquals(2, platform.setTextHistory.size)
+
+            // Returning into BETTING_OPEN after resume allows subsequent rounds normally
             testScheduler.advanceTimeBy(2000L)
             emitScreen(
                 engine,
@@ -780,17 +789,12 @@ class GameSessionRecoveryTest {
                     ribbon = listOf(3.40, 2.80, 2.20),
                     phase = GamePhase.BETTING_OPEN,
                     hasCancel = false,
-                    winBanner = 20.0,
-                    cashedOutMult = 2.0,
                     stakeText = "10.00"
                 )
             )
             runCurrent()
-            assertEquals("Game recovered", engine.state.value.statusLine)
-            assertEquals(20.0, repo.getTodayProfit(), 0.01)
-            assertEquals(2, repo.getRecentRounds().count { it.won != null })
-            // Still only 2 bets total: recovery scan never placed a 3rd bet even though BET_EVERY_ROUND is active
-            assertEquals(2, platform.setTextHistory.size)
+            assertTrue("Returning to BETTING_OPEN must allow next bet cleanly", engine.hasActiveBetLock())
+            assertEquals(3, platform.clickedNodes.count { it == "bet_btn" })
 
             engine.stopForExit()
             runCurrent()
@@ -839,7 +843,7 @@ class GameSessionRecoveryTest {
                 emitScreen(engine, platform, whatsapp)
                 runCurrent()
             }
-            assertFalse(engine.state.value.recoveryState.isInRecoveryFlow)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             assertTrue(platform.openedUrls.isEmpty())
             assertTrue(platform.clickedNodes.isEmpty())
 
@@ -858,7 +862,7 @@ class GameSessionRecoveryTest {
                 emitScreen(engine, platform, googlePage)
                 runCurrent()
             }
-            assertFalse(engine.state.value.recoveryState.isInRecoveryFlow)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             assertTrue(platform.openedUrls.isEmpty())
             assertTrue(platform.clickedNodes.isEmpty())
 
@@ -1021,11 +1025,11 @@ class GameSessionRecoveryTest {
             emitScreen(engine, platform, home)
             runCurrent()
 
-            // Recover back into game with high crash -> MUST NOT generate a new signal or place a bet!
+            // Return back into game with high crash -> resumes SESSION_ACTIVE passively (no new Blue signal on 2.90x)
             testScheduler.advanceTimeBy(2000L)
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime, ribbon = listOf(2.90, 3.50, 1.40), phase = GamePhase.BETTING_OPEN, stakeText = platform.currentStakeText ?: "20.00"))
             runCurrent()
-            assertEquals("Game recovered", engine.state.value.statusLine)
+            assertEquals("Session resumed", engine.state.value.statusLine)
             assertEquals(1, platform.clickedNodes.count { it == "bet_btn" })
 
             // 1st Blue (1.30x) -> still waiting for 2nd Blue
@@ -1049,10 +1053,10 @@ class GameSessionRecoveryTest {
     }
 
     // ------------------------------------------------------------------
-    // Edge Cases: Wrong game rejection, Retry limit failure, and AccessibilityController URL/screen classification
+    // Edge Cases: Wrong game rejection, passive GAME_MISSING without retries, and AccessibilityController URL/screen classification
     // ------------------------------------------------------------------
     @Test
-    fun `edge cases wrong game rejected retry exhaustion sets RECOVERY_FAILED and AccessibilityController extracts url and screen types`() = runTest {
+    fun `edge cases wrong game rejected stays GAME_MISSING without retries and AccessibilityController extracts url and screen types`() = runTest {
         // 1) Verify AccessibilityController URL, host, and screen type classification
         val loginNodes = listOf(
             ScannedNode("n0", UiTarget("n0", RectBounds(0, 0, 1080, 120), text = "https://www.betpawa.co.tz/login", viewId = "url_bar")),
@@ -1072,7 +1076,7 @@ class GameSessionRecoveryTest {
         val externalScan = AccessibilityController.scanNodes("com.android.chrome", externalNodes, nowMs = 2000L)
         assertEquals("google.com", externalScan.platformHost)
 
-        // 2) Verify wrong-game rejection and retry limit -> RECOVERY_FAILED
+        // 2) Verify wrong-game rejection and passive GAME_MISSING (no retries or RECOVERY_FAILED escalation)
         val app = ApplicationProvider.getApplicationContext<Application>()
         val db = Room.inMemoryDatabaseBuilder(app, BetManagerDatabase::class.java).allowMainThreadQueries().build()
         val dispatcher = StandardTestDispatcher(testScheduler)
@@ -1096,7 +1100,7 @@ class GameSessionRecoveryTest {
             runCurrent()
 
             val editCountBeforeWrongGame = platform.setTextHistory.size
-            // Wrong game (JetX) opened inside same platform -> MUST NOT accept as recovered, pre-edit JetX, or place any bet
+            // Wrong game (JetX) opened inside same platform -> MUST NOT pre-edit JetX, place bet, or tap nav
             val wrongGame = gameSnapshot(
                 nowMs = testScheduler.currentTime,
                 fullUrl = "https://www.betpawa.co.tz/jetx",
@@ -1111,9 +1115,9 @@ class GameSessionRecoveryTest {
             runCurrent()
             assertEquals(editCountBeforeWrongGame, platform.setTextHistory.size)
             assertTrue(platform.clickedNodes.none { it == "bet_btn" })
-            assertTrue(engine.state.value.recoveryState.isInRecoveryFlow)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
 
-            // Exhaust retries on an unavailable page with no matching game target -> transitions cleanly to RECOVERY_FAILED
+            // Multiple scans on an unavailable page stay GAME_MISSING without escalating to RECOVERY_FAILED
             val unavailable = ScreenMap(
                 timestampMs = testScheduler.currentTime,
                 packageName = "com.android.chrome",
@@ -1128,8 +1132,9 @@ class GameSessionRecoveryTest {
                 emitScreen(engine, platform, unavailable)
                 runCurrent()
             }
-            assertEquals(GameRecoveryState.RECOVERY_FAILED, engine.state.value.recoveryState)
-            assertEquals("Recovery unsuccessful — user action required", engine.state.value.statusLine)
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+            assertEquals(0, engine.currentSessionSnapshot()?.recoveryAttemptCount)
+            assertTrue(platform.openedUrls.isEmpty() && platform.clickedNodes.isEmpty())
 
             engine.stopForExit()
             runCurrent()
@@ -1139,10 +1144,10 @@ class GameSessionRecoveryTest {
     }
 
     // ------------------------------------------------------------------
-    // Test 10 — Fast recovery: lobby card beats soft loading & single URL-fail fallback
+    // Test 10 — Lobby classification pauses cleanly on GAME_MISSING with zero auto-reopen
     // ------------------------------------------------------------------
     @Test
-    fun `test 10 fast recovery classifies lobby with soft loading as GAME_LOBBY and falls back immediately after single URL failure`() = runTest {
+    fun `test 10 lobby with soft loading classifies GAME_LOBBY and pauses passively without opening URLs or clicking tiles`() = runTest {
         val lobbyNodes = listOf(
             ScannedNode("url", UiTarget("url", RectBounds(0, 0, 1080, 120), text = "https://www.betpawa.co.tz/casino", viewId = "url_bar")),
             ScannedNode("spinner", UiTarget("spinner", RectBounds(400, 140, 680, 200), text = "Loading...", isVisible = true)),
@@ -1174,24 +1179,17 @@ class GameSessionRecoveryTest {
             emitScreen(engine, platform, gameSnapshot(testScheduler.currentTime))
             runCurrent()
 
-            // First off-game lobby scan
             testScheduler.advanceTimeBy(1000L)
             emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
             runCurrent()
             assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
 
-            // Past fast CONFIRM_MISSING_MS (650ms) -> Priority 1 opens saved URL once
-            testScheduler.advanceTimeBy(700L)
+            testScheduler.advanceTimeBy(1800L)
             emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
             runCurrent()
-            assertEquals(1, platform.openedUrls.size)
-
-            // Saved URL stays on lobby after 1.0s cooldown -> immediately falls back to clicking tile_aviator (never wastes 2nd URL attempt)
-            testScheduler.advanceTimeBy(1100L)
-            emitScreen(engine, platform, scannedLobby.copy(timestampMs = testScheduler.currentTime))
-            runCurrent()
-            assertEquals(1, platform.openedUrls.size)
-            assertEquals(listOf("tile_aviator"), platform.clickedNodes)
+            assertTrue(platform.openedUrls.isEmpty())
+            assertTrue(platform.clickedNodes.isEmpty())
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
 
             engine.stopForExit()
             runCurrent()
@@ -1402,7 +1400,7 @@ class GameSessionRecoveryTest {
             runCurrent()
             assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
 
-            // 2) Accidental user exit to Android Launcher -> MUST trigger exit alarm AND reopen saved game URL!
+            // 2) Accidental user exit to Android Launcher -> triggers exit alarm once without relaunching URL or clicking shortcuts
             platform.urlLaunchEnabled = true
             val launcherScreen = ScreenMap(
                 timestampMs = testScheduler.currentTime,
@@ -1419,13 +1417,13 @@ class GameSessionRecoveryTest {
             runCurrent()
             assertTrue(
                 "Accidental exit to Android launcher must trigger exit alarm",
-                com.example.service.AlarmAudioController.activeAlarmTitle.value != null
+                com.example.service.AlarmAudioController.activeAlarmTitle.value?.contains("Left game screen") == true
             )
 
             testScheduler.advanceTimeBy(1500L)
             emitScreen(engine, platform, launcherScreen)
             runCurrent()
-            assertEquals(listOf("https://www.betpawa.co.tz/aviator" to "com.android.chrome"), platform.openedUrls)
+            assertTrue("Must NEVER open URLs or tap shortcuts to force user back", platform.openedUrls.isEmpty())
             assertTrue(platform.clickedNodes.none { it == "home_shortcut" })
 
             // Restoring back to game stops the exit alarm cleanly

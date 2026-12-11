@@ -472,16 +472,12 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
 
         val targetBounds = if (::engine.isInitialized) engine.activeTargetBounds() else null
         val cashOutBounds = if (::engine.isInitialized) engine.activeCashOutScanBounds() else null
-        val recovering = ::engine.isInitialized && engine.hasActiveRecoveryFlow()
 
         if (isWindowStateChanged) {
             serviceScope.launch {
                 val imeVisible = AndroidAccessibilityPlatform(this@ScreenEarnerAccessibilityService).hasImeWindow()
                 val betPending = ::engine.isInitialized && engine.isBetActionActive()
-                val allowSamePkg = ::engine.isInitialized && !betPending && (
-                    engine.state.value.isRunning ||
-                        engine.hasActiveRecoveryFlow()
-                    )
+                val allowSamePkg = ::engine.isInitialized && !betPending && engine.state.value.isRunning
                 val scan = scheduler.onWindowEvent(
                     packageName = pkg,
                     isWindowStateChanged = true,
@@ -489,7 +485,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     preferredBetPanelBounds = targetBounds,
                     allowSamePackageWindowTransition = allowSamePkg,
                     preferredCashOutPanelBounds = cashOutBounds,
-                    minSamePackageIntervalMs = if (recovering) 100L else 250L,
+                    minSamePackageIntervalMs = 250L,
                     allowLauncherExitCheck = launcherExitMonitor
                 )
                 if (scan != null) {
@@ -499,7 +495,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running, recovering, or clearing a bet lock
+        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running or clearing a bet lock
         val betPending = ::engine.isInitialized && engine.isBetActionActive()
         if (betPending) {
             trailingContentScanJob?.cancel()
@@ -508,8 +504,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val shouldScanContent = ::engine.isInitialized && (
             engine.state.value.isRunning ||
                 engine.state.value.handAutoBetEnabled ||
-                engine.hasActiveBetLock() ||
-                recovering
+                engine.hasActiveBetLock()
             )
         if (!shouldScanContent) return
 
@@ -517,7 +512,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             val scan = scheduler.onContentChangedThrottled(
                 packageName = pkg,
                 preferredBetPanelBounds = targetBounds,
-                minIntervalMs = if (recovering) 180L else 350L,
+                minIntervalMs = 350L,
                 preferredCashOutPanelBounds = cashOutBounds
             )
             if (scan != null) {
@@ -525,14 +520,13 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 engine.handleScreenEvent(scan)
             } else if (trailingContentScanJob?.isActive != true) {
                 trailingContentScanJob = serviceScope.launch {
-                    delay(if (recovering) 140L else 240L)
-                    val stillRecovering = ::engine.isInitialized && engine.hasActiveRecoveryFlow()
+                    delay(240L)
                     val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
                     val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
                     val followUp = scheduler.onContentChangedThrottled(
                         packageName = pkg,
                         preferredBetPanelBounds = trailingTarget,
-                        minIntervalMs = if (stillRecovering) 120L else 220L,
+                        minIntervalMs = 220L,
                         preferredCashOutPanelBounds = trailingCashOut
                     )
                     if (followUp != null) {

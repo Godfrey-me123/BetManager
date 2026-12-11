@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.engine.AutomationEngine
 import com.example.data.engine.EngineUiState
 import com.example.data.engine.PatternDetectionEngine
+import com.example.data.engine.TargetObservationCycle
 import com.example.data.engine.SmartAgentExplanation
 import com.example.data.engine.SmartAnalysisAgent
 import com.example.data.engine.StakeCalculator
@@ -65,6 +66,9 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val crashRecords: StateFlow<List<CrashRecord>> = repository.crashRecordsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val targetObservationCycles: StateFlow<List<TargetObservationCycle>> = repository.targetObservationCyclesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val notificationSettings: StateFlow<NotificationSettings> = repository.notificationSettingsFlow

@@ -161,30 +161,29 @@ class GameSessionRecoveryManager {
         }
 
         val exitedToLauncher = AccessibilityController.isLauncherPackage(map.packageName)
-        if (!isSameBettingPlatform(saved, map) && !exitedToLauncher) {
-            // Switched to another app or left the betting platform entirely -> NEVER trigger recovery
-            val resetState = if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
-                GameRecoveryState.RECOVERY_FAILED
-            } else {
-                GameRecoveryState.SESSION_ACTIVE
-            }
-            val preserved = saved.copy(
-                recoveryState = resetState,
+        val samePlatform = !exitedToLauncher && isSameBettingPlatform(saved, map)
+        if (!samePlatform) {
+            val leftMsg = "Left game screen - ${saved.gameTitle}"
+            val updated = saved.copy(
+                recoveryState = GameRecoveryState.GAME_MISSING,
+                recoveryStatusMessage = leftMsg,
+                recoveryAttemptCount = 0,
+                urlFailureCount = 0,
+                lastRecoveryAttemptMs = 0L,
                 gameMissingSinceMs = 0L,
                 missingScanCount = 0,
                 updatedAtMs = eventTimeMs
             )
             return RecoveryEvaluation(
-                updatedSnapshot = preserved,
-                recoveryState = resetState,
-                statusMessage = if (resetState == GameRecoveryState.RECOVERY_FAILED) {
-                    "Recovery unsuccessful — user action required"
-                } else {
-                    "Paused outside ${saved.siteName.ifBlank { saved.gameTitle }}"
-                },
+                updatedSnapshot = updated,
+                recoveryState = GameRecoveryState.GAME_MISSING,
+                statusMessage = leftMsg,
                 blockAutoBet = true,
                 pauseCrashTracking = true,
-                suppressStaleBetClear = true
+                suppressStaleBetClear = true,
+                logMessage = if (saved.recoveryState != GameRecoveryState.GAME_MISSING || saved.recoveryStatusMessage != leftMsg) {
+                    "Left game screen (${if (exitedToLauncher) "launcher" else map.packageName})"
+                } else null
             )
         }
 
@@ -192,36 +191,17 @@ class GameSessionRecoveryManager {
         val gameActiveAndMatches = map.gameWindowFound && !wrongGameActive
 
         if (gameActiveAndMatches) {
-            val sufficientlyLoaded = map.betButton != null ||
-                map.cancelButton != null ||
-                map.stakeField != null ||
-                (map.phase != GamePhase.UNKNOWN && (map.liveMultiplier != null || map.ribbonMultipliers.isNotEmpty()))
-
-            if (saved.recoveryState.isInRecoveryFlow && !sufficientlyLoaded) {
-                val verifying = saved.copy(
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    recoveryStatusMessage = "Verifying game",
-                    updatedAtMs = eventTimeMs
-                )
-                return RecoveryEvaluation(
-                    updatedSnapshot = verifying,
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    statusMessage = "Verifying game",
-                    blockAutoBet = true,
-                    pauseCrashTracking = true,
-                    suppressStaleBetClear = true
-                )
-            }
-
-            val wasRecovering = saved.recoveryState.isInRecoveryFlow
+            val wasAway = saved.recoveryState != GameRecoveryState.SESSION_ACTIVE &&
+                saved.recoveryState != GameRecoveryState.IDLE
             val verifiedUrl = map.fullUrl?.takeIf { isValidGameUrlForSession(it, saved) } ?: saved.fullGameUrl
             val restored = saved.copy(
                 platformHost = map.platformHost ?: saved.platformHost,
                 fullGameUrl = verifiedUrl,
                 recoveryState = GameRecoveryState.SESSION_ACTIVE,
-                recoveryStatusMessage = if (wasRecovering) "Game recovered" else "",
+                recoveryStatusMessage = if (wasAway) "Session resumed" else "",
                 recoveryAttemptCount = 0,
                 urlFailureCount = 0,
+                lastRecoveryAttemptMs = 0L,
                 gameMissingSinceMs = 0L,
                 missingScanCount = 0,
                 lastActiveGameSeenAtMs = eventTimeMs,
@@ -230,392 +210,54 @@ class GameSessionRecoveryManager {
             return RecoveryEvaluation(
                 updatedSnapshot = restored,
                 recoveryState = GameRecoveryState.SESSION_ACTIVE,
-                statusMessage = if (wasRecovering) "Game recovered" else null,
-                blockAutoBet = wasRecovering,
+                statusMessage = if (wasAway) "Session resumed" else null,
+                blockAutoBet = false,
                 pauseCrashTracking = false,
                 suppressStaleBetClear = false,
-                justRecoveredGame = wasRecovering,
-                logMessage = if (wasRecovering) "Game recovered: ${saved.gameTitle} on ${saved.siteName}" else null,
+                justRecoveredGame = false,
+                logMessage = if (wasAway) "Returned to game: ${saved.gameTitle} on ${saved.siteName}" else null,
                 logCategory = LogCategory.DETECTION
             )
         }
 
-        // Central trigger satisfied: active session + same platform in foreground + selected game missing
+        // Same platform is in foreground, but selected game is missing -> pause betting/tracking passively
         val screenType = classifyEffectiveScreen(map, wrongGameActive)
-        val isHardError = isHardErrorScreen(map)
-        val isLoadingOnly = screenType == PlatformScreenType.LOADING_OR_ERROR && !isHardError
-
-        // 1) Initial confirmation debounce so transient animations / loading never falsely trigger recovery
-        if (saved.recoveryState == GameRecoveryState.SESSION_ACTIVE || saved.recoveryState == GameRecoveryState.IDLE) {
-            val enteringMissing = saved.copy(
-                recoveryState = GameRecoveryState.GAME_MISSING,
-                recoveryStatusMessage = "Game screen lost",
-                gameMissingSinceMs = eventTimeMs,
-                missingScanCount = 1,
-                updatedAtMs = eventTimeMs
-            )
-            return RecoveryEvaluation(
-                updatedSnapshot = enteringMissing,
-                recoveryState = GameRecoveryState.GAME_MISSING,
-                statusMessage = "Game screen lost",
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true,
-                logMessage = "Game screen lost (${screenType.name}) on ${saved.siteName}"
-            )
-        }
-
-        if (saved.recoveryState == GameRecoveryState.GAME_MISSING) {
-            val missingSince = if (saved.gameMissingSinceMs > 0L) saved.gameMissingSinceMs else eventTimeMs
-            val elapsedMissing = (eventTimeMs - missingSince).coerceAtLeast(0L)
-            val scans = saved.missingScanCount + 1
-
-            val confirmed = when {
-                screenType == PlatformScreenType.LOGIN_SCREEN -> scans >= 2 || elapsedMissing >= 800L
-                isLoadingOnly -> elapsedMissing >= LOADING_GRACE_MS
-                else -> (scans >= 2 && elapsedMissing >= CONFIRM_MISSING_MS) || elapsedMissing >= MAX_CONFIRM_MISSING_MS
-            }
-
-            if (!confirmed) {
-                val waitingConfirm = saved.copy(
-                    missingScanCount = scans,
-                    gameMissingSinceMs = missingSince,
-                    recoveryStatusMessage = if (isLoadingOnly) "Game screen lost" else "Game screen lost",
-                    updatedAtMs = eventTimeMs
-                )
-                return RecoveryEvaluation(
-                    updatedSnapshot = waitingConfirm,
-                    recoveryState = GameRecoveryState.GAME_MISSING,
-                    statusMessage = "Game screen lost",
-                    blockAutoBet = true,
-                    pauseCrashTracking = true,
-                    suppressStaleBetClear = true
-                )
-            }
-
-            val pendingStatus = if (screenType == PlatformScreenType.LOGIN_SCREEN) {
-                "Waiting for login"
-            } else {
-                "Recovering previous game"
-            }
-            val confirmedMissing = saved.copy(
-                recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                recoveryStatusMessage = pendingStatus,
-                gameMissingSinceMs = missingSince,
-                missingScanCount = scans,
-                updatedAtMs = eventTimeMs
-            )
-            val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
-            val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
-                findMatchingGameTarget(saved, map.clickableTargets, map) != null
-
-            // Fall through into recovery execution unless login or early loading without reopen path requires waiting
-            if (screenType == PlatformScreenType.LOGIN_SCREEN || (isLoadingOnly && !hasDirectReopenPath)) {
-                return RecoveryEvaluation(
-                    updatedSnapshot = confirmedMissing,
-                    recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                    statusMessage = pendingStatus,
-                    blockAutoBet = true,
-                    pauseCrashTracking = true,
-                    suppressStaleBetClear = true,
-                    logMessage = if (screenType == PlatformScreenType.LOGIN_SCREEN) {
-                        "Waiting for login on ${saved.siteName}"
-                    } else {
-                        "Waiting for platform loading to settle"
-                    }
-                )
-            }
-            return attemptReopenStep(confirmedMissing, map, screenType, wrongGameActive, driver, eventTimeMs)
-        }
-
-        // 2) Already in RECOVERY_PENDING / REOPENING_GAME / VERIFYING_GAME / RECOVERY_FAILED
-        if (screenType == PlatformScreenType.LOGIN_SCREEN) {
-            // Never bypass authentication or press login controls automatically; reset attempt counters so post-login resumes immediately
-            val waitingLogin = saved.copy(
-                recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                recoveryStatusMessage = "Waiting for login",
-                recoveryAttemptCount = 0,
-                urlFailureCount = 0,
-                lastRecoveryAttemptMs = 0L,
-                updatedAtMs = eventTimeMs
-            )
-            return RecoveryEvaluation(
-                updatedSnapshot = waitingLogin,
-                recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                statusMessage = "Waiting for login",
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true,
-                logMessage = if (saved.recoveryStatusMessage != "Waiting for login") "Waiting for user login on ${saved.siteName}" else null
-            )
-        }
-
-        if (isLoadingOnly) {
-            val missingElapsed = if (saved.gameMissingSinceMs > 0L) (eventTimeMs - saved.gameMissingSinceMs).coerceAtLeast(0L) else 0L
-            val validRecoveryUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
-            val hasDirectReopenPath = (saved.isBrowserPlatform && validRecoveryUrl != null) ||
-                findMatchingGameTarget(saved, map.clickableTargets, map) != null
-            if (saved.recoveryState != GameRecoveryState.RECOVERY_FAILED &&
-                hasDirectReopenPath &&
-                missingElapsed >= LOADING_GRACE_MS
-            ) {
-                return attemptReopenStep(saved, map, screenType, wrongGameActive, driver, eventTimeMs)
-            }
-            val waitingLoad = saved.copy(
-                recoveryState = if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
-                    GameRecoveryState.RECOVERY_FAILED
-                } else {
-                    GameRecoveryState.RECOVERY_PENDING
-                },
-                recoveryStatusMessage = if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
-                    "Recovery unsuccessful — user action required"
-                } else {
-                    "Recovering previous game"
-                },
-                updatedAtMs = eventTimeMs
-            )
-            return RecoveryEvaluation(
-                updatedSnapshot = waitingLoad,
-                recoveryState = waitingLoad.recoveryState,
-                statusMessage = waitingLoad.recoveryStatusMessage,
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true
-            )
-        }
-
-        if (saved.recoveryState == GameRecoveryState.RECOVERY_FAILED) {
-            // If platform became healthy again after a prior error/unavailable page or offers a valid game card, allow resuming recovery
-            val wasFromError = saved.recoveryStatusMessage.contains("error", ignoreCase = true) ||
-                HARD_ERROR_HINTS.any { saved.recoveryStatusMessage.lowercase(Locale.US).contains(it) }
-            val hasHealthyGameTarget = !isHardError &&
-                findMatchingGameTarget(saved, map.clickableTargets, map) != null
-            val recoveredToHealthyPlatform = !isHardError &&
-                (screenType == PlatformScreenType.PLATFORM_HOME || screenType == PlatformScreenType.GAME_LOBBY)
-            if ((wasFromError && recoveredToHealthyPlatform) || hasHealthyGameTarget) {
-                val resumed = saved.copy(
-                    recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                    recoveryStatusMessage = "Recovering previous game",
-                    recoveryAttemptCount = 0,
-                    urlFailureCount = 0,
-                    lastRecoveryAttemptMs = 0L,
-                    updatedAtMs = eventTimeMs
-                )
-                return attemptReopenStep(resumed, map, screenType, wrongGameActive, driver, eventTimeMs)
-            }
-            return RecoveryEvaluation(
-                updatedSnapshot = saved,
-                recoveryState = GameRecoveryState.RECOVERY_FAILED,
-                statusMessage = "Recovery unsuccessful — user action required",
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true
-            )
-        }
-
-        return attemptReopenStep(saved, map, screenType, wrongGameActive, driver, eventTimeMs)
-    }
-
-    private suspend fun attemptReopenStep(
-        saved: GameSessionSnapshot,
-        map: ScreenMap,
-        screenType: PlatformScreenType,
-        wrongGameActive: Boolean,
-        driver: AutoTouchDriver?,
-        eventTimeMs: Long
-    ): RecoveryEvaluation {
-        val hardErrorNow = isHardErrorScreen(map)
-        val requiredCooldownMs = cooldownMsForAttempt(saved.recoveryAttemptCount, hardErrorNow)
-        if (saved.lastRecoveryAttemptMs > 0L && (eventTimeMs - saved.lastRecoveryAttemptMs) < requiredCooldownMs) {
-            val waitStatus = if (saved.recoveryState == GameRecoveryState.VERIFYING_GAME) {
-                "Verifying game"
-            } else {
-                "Recovering previous game"
-            }
-            return RecoveryEvaluation(
-                updatedSnapshot = saved.copy(updatedAtMs = eventTimeMs),
-                recoveryState = saved.recoveryState,
-                statusMessage = waitStatus,
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true
-            )
-        }
-
-        val maxAllowedAttempts = if (hardErrorNow) MAX_RECOVERY_ATTEMPTS else MAX_TRANSIENT_RECOVERY_ATTEMPTS
-        if (saved.recoveryAttemptCount >= maxAllowedAttempts) {
-            val failed = saved.copy(
-                recoveryState = GameRecoveryState.RECOVERY_FAILED,
-                recoveryStatusMessage = "Recovery unsuccessful — user action required",
-                updatedAtMs = eventTimeMs
-            )
-            return RecoveryEvaluation(
-                updatedSnapshot = failed,
-                recoveryState = GameRecoveryState.RECOVERY_FAILED,
-                statusMessage = "Recovery unsuccessful — user action required",
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true,
-                logMessage = "Game session recovery failed after $maxAllowedAttempts attempts",
-                logCategory = LogCategory.ERROR
-            )
-        }
-
-        val urlFailures = if (saved.recoveryState == GameRecoveryState.VERIFYING_GAME && !saved.fullGameUrl.isNullOrBlank()) {
-            saved.urlFailureCount + 1
+        val missingSince = if (saved.recoveryState == GameRecoveryState.GAME_MISSING && saved.gameMissingSinceMs > 0L) {
+            saved.gameMissingSinceMs
         } else {
-            saved.urlFailureCount
+            eventTimeMs
         }
-
-        val currentUrlLower = map.fullUrl?.trim()?.lowercase(Locale.US).orEmpty()
-        val savedGameToken = saved.gameId.takeIf { it.isNotBlank() && it != "unknown" }
-            ?: saved.gameTitle.trim().lowercase(Locale.US)
-        val onLauncher = AccessibilityController.isLauncherPackage(map.packageName)
-        val alreadyOnSavedGameUrl = !onLauncher &&
-            !wrongGameActive &&
-            currentUrlLower.isNotBlank() &&
-            savedGameToken.isNotBlank() &&
-            currentUrlLower.contains(savedGameToken) &&
-            screenType != PlatformScreenType.PLATFORM_HOME &&
-            screenType != PlatformScreenType.GAME_LOBBY &&
-            screenType != PlatformScreenType.LOGIN_SCREEN
-
-        if (alreadyOnSavedGameUrl) {
-            return RecoveryEvaluation(
-                updatedSnapshot = saved.copy(
-                    recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                    recoveryStatusMessage = "Waiting for game controls",
-                    updatedAtMs = eventTimeMs
-                ),
-                recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                statusMessage = "Waiting for game controls",
-                blockAutoBet = true,
-                pauseCrashTracking = true,
-                suppressStaleBetClear = true
-            )
-        }
-
-        // Priority 1: Saved full game URL inside browser platform (never invent URLs)
-        val savedUrl = saved.fullGameUrl?.takeIf { isValidGameUrlForSession(it, saved) }
-        if (driver != null && saved.isBrowserPlatform && savedUrl != null && urlFailures < 1 && !wrongGameActive) {
-            val launched = driver.openSavedGameUrl(savedUrl, saved.platformPackage)
-            if (launched) {
-                val reopening = saved.copy(
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    recoveryStatusMessage = "Reopening selected game",
-                    recoveryAttemptCount = saved.recoveryAttemptCount + 1,
-                    urlFailureCount = urlFailures,
-                    lastRecoveryAttemptMs = eventTimeMs,
-                    updatedAtMs = eventTimeMs
-                )
-                return RecoveryEvaluation(
-                    updatedSnapshot = reopening,
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    statusMessage = "Reopening selected game",
-                    blockAutoBet = true,
-                    pauseCrashTracking = true,
-                    suppressStaleBetClear = true,
-                    logMessage = "Reopening ${saved.gameTitle} via saved URL (attempt ${reopening.recoveryAttemptCount})"
-                )
-            }
-        }
-
-        // Priority 2: Click exact matching game card/link from scanned accessibility / OCR targets
-        val targets = if (onLauncher) {
-            emptyList()
+        val scans = if (saved.recoveryState == GameRecoveryState.GAME_MISSING) {
+            saved.missingScanCount + 1
         } else {
-            map.clickableTargets.ifEmpty {
-                driver?.findVisibleClickableTargets().orEmpty()
-            }
+            1
         }
-        val exactGameTarget = findMatchingGameTarget(saved, targets, map)
-        if (driver != null && exactGameTarget != null) {
-            val clickRes = driver.clickTarget(
-                target = exactGameTarget,
-                allowDebounceSkip = false,
-                sourceFunction = "GameSessionRecoveryManager.attemptReopenStep.gameCard",
-                actionType = com.example.service.TouchActionType.RECOVERY_NAV_TAP
-            )
-            if (clickRes.isProceedable) {
-                val reopening = saved.copy(
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    recoveryStatusMessage = "Reopening selected game",
-                    recoveryAttemptCount = saved.recoveryAttemptCount + 1,
-                    urlFailureCount = urlFailures,
-                    lastRecoveryAttemptMs = eventTimeMs,
-                    updatedAtMs = eventTimeMs
-                )
-                return RecoveryEvaluation(
-                    updatedSnapshot = reopening,
-                    recoveryState = GameRecoveryState.VERIFYING_GAME,
-                    statusMessage = "Reopening selected game",
-                    blockAutoBet = true,
-                    pauseCrashTracking = true,
-                    suppressStaleBetClear = true,
-                    logMessage = "Reopening ${saved.gameTitle} via target '${exactGameTarget.primaryText()}' (attempt ${reopening.recoveryAttemptCount})"
-                )
-            }
+        val statusMsg = when {
+            screenType == PlatformScreenType.LOGIN_SCREEN -> "Waiting for login"
+            else -> "Left game screen - ${saved.gameTitle}"
         }
-
-        // Priority 3: Safe section navigation when on an unrelated platform sub-page or wrong game
-        if (driver != null && !onLauncher && (screenType == PlatformScreenType.OTHER_PLATFORM_PAGE || screenType == PlatformScreenType.PLATFORM_HOME || wrongGameActive)) {
-            val navTarget = findLobbyNavigationTarget(targets, map)
-            if (navTarget != null) {
-                val clickRes = driver.clickTarget(
-                    target = navTarget,
-                    allowDebounceSkip = false,
-                    sourceFunction = "GameSessionRecoveryManager.attemptReopenStep.lobbyNav",
-                    actionType = com.example.service.TouchActionType.RECOVERY_NAV_TAP
-                )
-                if (clickRes.isProceedable) {
-                    val navigating = saved.copy(
-                        recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                        recoveryStatusMessage = "Recovering previous game",
-                        recoveryAttemptCount = saved.recoveryAttemptCount + 1,
-                        urlFailureCount = urlFailures,
-                        lastRecoveryAttemptMs = eventTimeMs,
-                        updatedAtMs = eventTimeMs
-                    )
-                    return RecoveryEvaluation(
-                        updatedSnapshot = navigating,
-                        recoveryState = GameRecoveryState.RECOVERY_PENDING,
-                        statusMessage = "Recovering previous game",
-                        blockAutoBet = true,
-                        pauseCrashTracking = true,
-                        suppressStaleBetClear = true,
-                        logMessage = "Navigating via '${navTarget.primaryText()}' to recover ${saved.gameTitle}"
-                    )
-                }
-            }
-        }
-
-        // No safe navigation action succeeded on this scan — record failed attempt and enforce bounded retry cap
-        val nextAttempts = saved.recoveryAttemptCount + 1
-        val exhausted = nextAttempts >= maxAllowedAttempts
-        val nextState = if (exhausted) GameRecoveryState.RECOVERY_FAILED else GameRecoveryState.RECOVERY_PENDING
-        val nextMsg = if (exhausted) {
-            "Recovery unsuccessful — user action required"
-        } else if (hardErrorNow) {
-            "Recovering previous game (platform error)"
-        } else {
-            "Recovering previous game"
-        }
+        val missingSnapshot = saved.copy(
+            recoveryState = GameRecoveryState.GAME_MISSING,
+            recoveryStatusMessage = statusMsg,
+            recoveryAttemptCount = 0,
+            urlFailureCount = 0,
+            lastRecoveryAttemptMs = 0L,
+            gameMissingSinceMs = missingSince,
+            missingScanCount = scans,
+            updatedAtMs = eventTimeMs
+        )
         return RecoveryEvaluation(
-            updatedSnapshot = saved.copy(
-                recoveryState = nextState,
-                recoveryStatusMessage = nextMsg,
-                recoveryAttemptCount = nextAttempts,
-                urlFailureCount = urlFailures,
-                lastRecoveryAttemptMs = eventTimeMs,
-                updatedAtMs = eventTimeMs
-            ),
-            recoveryState = nextState,
-            statusMessage = nextMsg,
+            updatedSnapshot = missingSnapshot,
+            recoveryState = GameRecoveryState.GAME_MISSING,
+            statusMessage = statusMsg,
             blockAutoBet = true,
             pauseCrashTracking = true,
             suppressStaleBetClear = true,
-            logMessage = if (exhausted) "Game session recovery exhausted retries: user action required" else null,
-            logCategory = if (exhausted) LogCategory.ERROR else LogCategory.SKIP
+            logMessage = if (saved.recoveryState != GameRecoveryState.GAME_MISSING) {
+                "Left game screen (${screenType.name}) on ${saved.siteName}"
+            } else {
+                null
+            }
         )
     }
 

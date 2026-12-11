@@ -19,6 +19,7 @@ import com.example.data.model.RoundRecord
 import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyRule
 import com.example.data.model.StrategyRuleType
+import com.example.data.model.TargetObservationCycleEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -35,9 +36,10 @@ import kotlinx.coroutines.launch
         NotificationSettings::class,
         NotificationHistoryRecord::class,
         CrashRecord::class,
-        MultiplierRecord::class
+        MultiplierRecord::class,
+        TargetObservationCycleEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -93,6 +95,14 @@ abstract class BetManagerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS target_observation_cycles (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, sessionId TEXT NOT NULL, gameId TEXT NOT NULL, gameName TEXT NOT NULL, configuredTarget REAL NOT NULL, cycleStatus TEXT NOT NULL, startTimestampMs INTEGER NOT NULL, endTimestampMs INTEGER, startWinningAnchorMultiplier REAL NOT NULL, startWinningAnchorColorHex TEXT NOT NULL, startLossMultiplier REAL, endWinningMultiplier REAL, serializedPatterns TEXT NOT NULL, totalPatterns INTEGER NOT NULL, verifiedWin INTEGER NOT NULL, missedOrUnplaced INTEGER NOT NULL, occurrenceKey TEXT NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_target_observation_cycles_gameId ON target_observation_cycles (gameId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_target_observation_cycles_occurrenceKey ON target_observation_cycles (occurrenceKey)")
+            }
+        }
+
         fun getInstance(context: Context): BetManagerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -100,7 +110,7 @@ abstract class BetManagerDatabase : RoomDatabase() {
                     BetManagerDatabase::class.java,
                     "betmanager_db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .fallbackToDestructiveMigration()
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()

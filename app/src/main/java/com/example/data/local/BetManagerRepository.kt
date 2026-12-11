@@ -14,6 +14,7 @@ import com.example.data.model.NotificationInteractionStatus
 import com.example.data.model.NotificationSettings
 import com.example.data.model.PatternOccurrenceRecord
 import com.example.data.model.RoundRecord
+import com.example.data.engine.TargetObservationCycle
 import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyRule
 import kotlinx.coroutines.flow.Flow
@@ -74,8 +75,23 @@ class BetManagerRepository(
     val notificationSettingsFlow: Flow<NotificationSettings> =
         dao.observeNotificationSettings().map { it ?: NotificationSettings() }
     val notificationHistoryFlow: Flow<List<NotificationHistoryRecord>> = dao.observeNotificationHistory()
+    val targetObservationCyclesFlow: Flow<List<TargetObservationCycle>> = dao.observeTargetObservationCycles().map { list ->
+        list.map { TargetObservationCycle.fromEntity(it) }
+    }
 
     fun todayProfitFlow(): Flow<Double> = dao.observeTodayProfit(startOfTodayMs())
+
+    suspend fun getTargetObservationCycles(): List<TargetObservationCycle> {
+        return dao.getTargetObservationCycles().map { TargetObservationCycle.fromEntity(it) }
+    }
+
+    suspend fun upsertTargetObservationCycle(cycle: TargetObservationCycle): Long {
+        return dao.upsertTargetObservationCycle(cycle.toEntity())
+    }
+
+    suspend fun clearTargetObservationCycles() {
+        dao.clearTargetObservationCycles()
+    }
 
     suspend fun ensureInitialized() {
         BetManagerDatabase.seedDefaultsIfNeeded(dao)
@@ -216,9 +232,10 @@ class BetManagerRepository(
     suspend fun clearLogs() = dao.clearLogs()
 
     /**
-     * Wipes play-session state (rounds, crash/multiplier history, pattern occurrences,
-     * notification history, logs, stake progression, consumed triggers, calibrated bounds)
-     * while preserving user settings, strategies, alarm/notification preferences, and overlay positions.
+     * Wipes persisted SharedPreferences session state (stake/progression keys, continuous recovery
+     * owner, consumed triggers, calibrated bounds, and saved game-session snapshot) while
+     * preserving user settings, strategies, alarm/notification preferences, overlay positions,
+     * and database records.
      */
     suspend fun clearSessionData() {
         synchronized(progressionPrefsLock) {
@@ -241,6 +258,18 @@ class BetManagerRepository(
                 .remove(KEY_GAME_SESSION_SNAPSHOT)
                 .commit()
         }
+    }
+
+    /**
+     * Clears only previously recorded game-session history tables (rounds, crash records,
+     * multiplier records, pattern occurrences) when starting a fresh play session, keeping
+     * settings, strategies, preferences, calibrated bounds, logs, notifications, and progression intact.
+     */
+    suspend fun clearRecordedGameData() {
+        dao.clearRounds()
+        dao.clearCrashRecords()
+        dao.clearMultiplierRecords()
+        dao.clearPatternOccurrences()
     }
 
     suspend fun clearHistoryData() {

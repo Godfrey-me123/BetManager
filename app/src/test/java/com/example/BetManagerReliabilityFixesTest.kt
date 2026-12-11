@@ -432,15 +432,13 @@ class BetManagerReliabilityFixesTest {
             screenContextProvider = { platform.screen }
         }
         val firstAttempt = manager.evaluate(saved, lobbyWithExitsOnly, isRunning = true, driver = driver, eventTimeMs = 5_000L)
-        assertTrue(
-            firstAttempt.recoveryState == GameRecoveryState.GAME_MISSING ||
-                firstAttempt.recoveryState == GameRecoveryState.RECOVERY_PENDING ||
-                firstAttempt.recoveryState == GameRecoveryState.RECOVERY_FAILED
-        )
-        assertTrue("Recovery must NEVER click X/Close/Quit/Back", platform.clickedNodes.isEmpty())
-        assertTrue("Recovery must NEVER tap exit coordinates", platform.gestureTaps.isEmpty())
+        assertEquals(GameRecoveryState.GAME_MISSING, firstAttempt.recoveryState)
+        assertTrue(firstAttempt.blockAutoBet)
+        assertTrue(firstAttempt.pauseCrashTracking)
+        assertTrue("Recovery must NEVER click X/Close/Quit/Back or lobby cards", platform.clickedNodes.isEmpty())
+        assertTrue("Recovery must NEVER tap coordinates", platform.gestureTaps.isEmpty())
 
-        // Now valid Aviator card is present alongside exits -> only safe card can be clicked
+        // Even when a matching Aviator card is present in the lobby, Change B forbids automatic reopening/taps
         val lobbyWithSafeCard = lobbyWithExitsOnly.copy(
             timestampMs = 9_500L,
             clickableTargets = listOf(dangerousX, closeAviator, quitBtn, backBtn, safeCard)
@@ -454,16 +452,9 @@ class BetManagerReliabilityFixesTest {
             driver = driver,
             eventTimeMs = 9_500L
         )
-        assertTrue(
-            secondAttempt.recoveryState == GameRecoveryState.REOPENING_GAME ||
-                secondAttempt.recoveryState == GameRecoveryState.VERIFYING_GAME
-        )
-        assertTrue("Recovery must tap/click safe_aviator_card only", platform.gestureTaps.any {
-            safeCard.bounds.containsPoint(it.first, it.second)
-        } || platform.clickedNodes == listOf("safe_aviator_card"))
-        assertTrue("Recovery must NEVER touch dangerousX", platform.gestureTaps.none {
-            dangerousX.bounds.containsPoint(it.first, it.second)
-        })
+        assertEquals(GameRecoveryState.GAME_MISSING, secondAttempt.recoveryState)
+        assertTrue(secondAttempt.blockAutoBet)
+        assertTrue("Must never click or tap any navigation node automatically", platform.clickedNodes.isEmpty() && platform.gestureTaps.isEmpty())
     }
 
     // ------------------------------------------------------------------
@@ -667,7 +658,7 @@ class BetManagerReliabilityFixesTest {
             engine.handleScreenEvent(inFlight)
             runCurrent()
 
-            // Temporary exit from Aviator -> recovery attempts reopen URL, wrong game JetX rejected, Aviator pending bet NOT settled while away
+            // Temporary exit from Aviator -> passive pause (no URL relaunch), wrong game JetX rejected, Aviator pending bet NOT settled while away
             testScheduler.advanceTimeBy(2_500L)
             val lobby = lobbyScreenMap(testScheduler.currentTime)
             platform.screen = lobby
@@ -676,7 +667,8 @@ class BetManagerReliabilityFixesTest {
             testScheduler.advanceTimeBy(2_500L)
             engine.handleScreenEvent(lobby.copy(timestampMs = testScheduler.currentTime))
             runCurrent()
-            assertTrue("Reopen should launch saved Aviator URL", platform.openedUrls.any { it.first.contains("aviator") })
+            assertTrue("Must not auto-launch Aviator URL when user exits game", platform.openedUrls.isEmpty())
+            assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertTrue(engine.hasActiveBetLock())
 
@@ -1191,7 +1183,7 @@ class BetManagerReliabilityFixesTest {
             assertEquals(initialTaps, platform.gestureTaps.size)
             assertTrue(engine.state.value.isRunning)
 
-            // Repeated recovery calls respect bounded exponential backoff instead of exhausting all attempts in 4s
+            // Repeated missing-screen evaluations classify GAME_MISSING without automatic URL/tap retries or failure escalation
             val recovery = GameSessionRecoveryManager()
             val saved = GameSessionSnapshot(
                 sessionActive = true,
@@ -1216,8 +1208,9 @@ class BetManagerReliabilityFixesTest {
                 val eval = recovery.evaluate(currentSnap, lobby, true, AutoTouchDriver(platform), t)
                 currentSnap = eval.updatedSnapshot ?: currentSnap
             }
-            assertTrue("Backoff prevents exhausting all 8 attempts inside 9 seconds", currentSnap.recoveryAttemptCount < 8)
-            assertFalse("Should not fail recovery during short transient backoff", currentSnap.recoveryState == GameRecoveryState.RECOVERY_FAILED)
+            assertEquals(0, currentSnap.recoveryAttemptCount)
+            assertEquals(GameRecoveryState.GAME_MISSING, currentSnap.recoveryState)
+            assertTrue(platform.openedUrls.isEmpty())
 
             engine.stopForExit()
             runCurrent()

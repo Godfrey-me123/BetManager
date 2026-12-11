@@ -53,7 +53,8 @@ fun PatternRecognitionScreen(
     agentExplanation: SmartAgentExplanation,
     selectedGameId: String,
     onSelectGameId: (String) -> Unit,
-    engineState: EngineUiState = EngineUiState()
+    engineState: EngineUiState = EngineUiState(),
+    targetObservationCycles: List<com.example.data.engine.TargetObservationCycle> = emptyList()
 ) {
     val scrollState = rememberScrollState()
 
@@ -349,6 +350,104 @@ fun PatternRecognitionScreen(
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+                    }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("patterns_detected_after_loss_card"),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "PATTERNS DETECTED AFTER LOSS (TARGET-BASED HISTORY)",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    color = PrimaryCobalt
+                )
+                val filteredCycles = if (selectedGameId == "ALL") targetObservationCycles else targetObservationCycles.filter { it.gameId == selectedGameId }
+                if (filteredCycles.isEmpty()) {
+                    Text(
+                        text = "No target-based observation cycles recorded yet. Cycles start upon genuine betting loss and record patterns until the next win.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Text(
+                        text = "Total Recorded Cycles: ${filteredCycles.size} · Completed Wins: ${filteredCycles.count { it.verifiedWin }}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    filteredCycles.take(10).forEach { cycle ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Target ${String.format(Locale.US, "%.2fx", cycle.configuredTarget)} · ${cycle.cycleStatus}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = PrimaryCobalt
+                                    )
+                                    Text(
+                                        text = if (cycle.verifiedWin) "VERIFIED WIN" else if (cycle.missedOrUnplaced) "MISSED/UNPLACED" else "INCOMPLETE",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = if (cycle.verifiedWin) ActionStartEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    item {
+                                        Surface(
+                                            color = PrimaryCobalt.copy(alpha = 0.15f),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "START WIN [${String.format(Locale.US, "%.2fx", cycle.startWinningAnchorMultiplier)}]",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.sp,
+                                                color = PrimaryCobalt,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                    cycle.patterns.forEach { pat ->
+                                        item {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                                                shape = RoundedCornerShape(6.dp),
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
+                                            ) {
+                                                val patDesc = pat.crashes.joinToString(" → ") { "${String.format(Locale.US, "%.2fx", it.multiplier)}" }
+                                                Text(
+                                                    text = "P${pat.patternNumber} [$patDesc]",
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    fontSize = 10.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
