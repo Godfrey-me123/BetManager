@@ -104,7 +104,7 @@ class BetSequence(
             betTapDispatchedAtMs = betTapDispatchedAtMs
         )
 
-        fun budgetExpired(): Boolean = false
+        fun budgetExpired(): Boolean = (timeProvider() - detectedAtMs) >= BUDGET_MS
 
         // 1. Pre-checks
         if (!isRunning && !isManualTrigger) {
@@ -132,8 +132,59 @@ class BetSequence(
             return abort(stake, "Bet window budget expired waiting for execution", LogCategory.SKIP, timings = currentTimings())
         }
 
-        // 3. Fresh scan (S2), targeting calibrated BET hand panel if specified
-        val scan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+        // 3. Fresh scan (S2), targeting calibrated BET hand panel if specified (skip redundant ML Kit OCR when recent open scan already read balance/autoCashOut)
+        val prevScan = scheduler.lastScreenMap
+        val prevScanAgeMs = if (prevScan != null && prevScan.timestampMs > 0L) {
+            (timeProvider() - prevScan.timestampMs).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        val canReuseOcrFromRecentScan = prevScan != null &&
+            prevScan.gameWindowFound &&
+            prevScan.phase == GamePhase.BETTING_OPEN &&
+            prevScanAgeMs in 0L..750L &&
+            (config.balanceFloor <= 0.0 || prevScan.balance != null) &&
+            (!config.gameAutoCashOutEnabled ||
+                (prevScan.autoCashOutState != com.example.service.SwitchState.UNREADABLE &&
+                    prevScan.autoCashOutTarget != null))
+        var scan = scheduler.runScan(
+            reason = ScanReason.PRE_BET_S2,
+            preferredBetPanelBounds = preferredBetBounds,
+            skipOcr = canReuseOcrFromRecentScan
+        )
+        if (canReuseOcrFromRecentScan && prevScan != null) {
+            scan = scan.copy(
+                balance = scan.balance ?: prevScan.balance,
+                currency = scan.currency.ifBlank { prevScan.currency },
+                autoCashOutState = if (scan.autoCashOutState != com.example.service.SwitchState.UNREADABLE) {
+                    scan.autoCashOutState
+                } else {
+                    prevScan.autoCashOutState
+                },
+                autoCashOutStateSource = if (scan.autoCashOutState != com.example.service.SwitchState.UNREADABLE) {
+                    scan.autoCashOutStateSource
+                } else {
+                    prevScan.autoCashOutStateSource
+                },
+                autoCashOutTarget = scan.autoCashOutTarget ?: prevScan.autoCashOutTarget,
+                autoCashOutTargetSource = if (scan.autoCashOutTarget != null) {
+                    scan.autoCashOutTargetSource
+                } else {
+                    prevScan.autoCashOutTargetSource
+                },
+                ribbonMultipliers = scan.ribbonMultipliers.ifEmpty { prevScan.ribbonMultipliers }
+            )
+            if ((!scan.gameWindowFound ||
+                    (scan.betButton == null && scan.cancelButton == null && preferredBetBounds == null)) &&
+                !budgetExpired()
+            ) {
+                scan = scheduler.runScan(
+                    reason = ScanReason.PRE_BET_S2,
+                    preferredBetPanelBounds = preferredBetBounds,
+                    skipOcr = false
+                )
+            }
+        }
         driver.lastScreenContext = scan
         if (!scan.gameWindowFound) {
             return abort(stake, "Game window not found", LogCategory.SKIP, timings = currentTimings())
@@ -347,13 +398,16 @@ class BetSequence(
         }
 
         val imeClosedAfterSync = !driver.hasImeWindow()
-        val fastPathNoLayoutSettle = !syncResult.usedTouchTap &&
+        val fastPathNoLayoutSettle = (!syncResult.usedTouchTap || syncResult.alreadySynced) &&
             imeClosedAfterSync &&
             latestScanForIme.phase == GamePhase.BETTING_OPEN &&
             preBetBetBtn.isEnabled &&
             preBetBetBtn.isVisible
 
         if (fastPathNoLayoutSettle) {
+            if (budgetExpired()) {
+                return abort(stake, "Bet window budget expired before tap", LogCategory.SKIP, preBetStakeField.primaryText(), timings = currentTimings())
+            }
             // Immediate pre-tap verification without unnecessary keyboard close / layout-settle re-scans
             val immediateVerify = driver.verifyStakeImmediatelyBeforeTap(
                 fieldTarget = preBetStakeField,
@@ -397,7 +451,7 @@ class BetSequence(
             val hasIme = driver.hasImeWindow()
             val remainingPreTapMs = (BUDGET_MS - (timeProvider() - detectedAtMs)).coerceAtLeast(120L)
             val settleResult = driver.closeKeyboardAndWaitLayoutSettleDetailed(
-                settleIntervalMs = if (hasIme) 35L else 0L,
+                settleIntervalMs = if (hasIme) 20L else 0L,
                 timeoutMs = minOf(if (hasIme) 1200L else 500L, remainingPreTapMs),
                 preferredBetPanelBounds = preferredBetBounds,
                 preKeyboardBetBounds = preKeyboardBetBounds

@@ -824,4 +824,236 @@ class ExecutionDelayOptimizationTest {
             db.close()
         }
     }
+
+    @Test
+    fun `scenario 9 transient layout shift over 16px after keyboard close settles without abort or stage out`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "10.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val shiftedBetTarget = UiTarget("bet_btn", RectBounds(500, 930, 960, 1070), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var betAccepted = false
+        var imeOpen = false
+        var setTextCalls = 0
+        var backCalls = 0
+        var postBackScans = 0
+
+        val platform = object : DriverPlatform {
+            override val ownPackageName: String = "com.aistudio.betmanager.rtxpvw"
+            override val preferRealTouchGesture: Boolean = true
+            var currentStakeText: String? = "10.00"
+            var focusedTarget: UiTarget? = stakeTarget
+
+            override fun currentTimeMs(): Long = testScheduler.currentTime
+            override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap {
+                testScheduler.advanceTimeBy(15L)
+                val currentBetBtn = when {
+                    betAccepted -> null
+                    backCalls > 0 -> {
+                        postBackScans++
+                        // 1st post-Back scan simulates transient 50px keyboard-dismiss animation shift; 2nd+ settles back
+                        if (postBackScans == 1) shiftedBetTarget else betTarget
+                    }
+                    else -> betTarget
+                }
+                return ScreenMap(
+                    timestampMs = testScheduler.currentTime,
+                    packageName = "com.android.chrome",
+                    phase = GamePhase.BETTING_OPEN,
+                    balance = 5000.0,
+                    hasImeWindow = imeOpen,
+                    stakeField = stakeTarget.copy(text = currentStakeText ?: "10.00"),
+                    betButton = currentBetBtn,
+                    cancelButton = if (betAccepted) cancelTarget else null
+                )
+            }
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget? = scanScreen().stakeField
+            override fun findFocusedInput(): UiTarget? = focusedTarget
+            override fun hasImeWindow(): Boolean = imeOpen
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean {
+                setTextCalls++
+                if (setTextCalls == 1) return false // Force touch fallback that opens keyboard
+                currentStakeText = text
+                focusedTarget = stakeTarget.copy(text = text, isFocused = true)
+                return true
+            }
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+                delay(15L)
+                if (x < 450f) {
+                    imeOpen = true
+                } else {
+                    betAccepted = true
+                }
+                return true
+            }
+            override fun performGlobalBack(): Boolean {
+                backCalls++
+                imeOpen = false
+                return true
+            }
+        }
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = BetSequence(
+            AutoTouchDriver(platform),
+            ScanScheduler(platform, scanDispatcher = dispatcher, timeProvider = { testScheduler.currentTime }),
+            timeProvider = { testScheduler.currentTime }
+        )
+
+        val res = seq.execute(
+            config = StrategyConfig(baseStake = 50.0),
+            stake = 50.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = StrategyDecision(true, "Signal", "ok"),
+            signalDetectedAtMs = testScheduler.currentTime,
+            executionRequestedAtMs = testScheduler.currentTime,
+            ownershipAcquiredAtMs = testScheduler.currentTime
+        )
+
+        assertTrue("Transient layout shift on 1st post-Back scan must settle and place bet: ${res.reason}", res.placed)
+        assertTrue("Bet must confirm after settling", res.confirmed)
+        assertEquals("Back must fire strictly once", 1, backCalls)
+        assertTrue("Post-Back scans must settle cleanly", postBackScans >= 2)
+    }
+
+    @Test
+    fun `scenario 10 simplified betting cycle loss sequence and win sequence execute cleanly`() = runTest {
+        val stakeTarget = UiTarget("stake", RectBounds(100, 1000, 340, 1080), text = "10.00", isEditable = true, isClickable = true)
+        val betTarget = UiTarget("bet_btn", RectBounds(500, 980, 960, 1120), text = "Bet", isClickable = true)
+        val cancelTarget = UiTarget("cancel_btn", RectBounds(500, 980, 960, 1120), text = "Cancel", isClickable = true)
+
+        var currentPhase = GamePhase.BETTING_OPEN
+        var currentRibbon = listOf(3.10, 4.20)
+        var currentBalance = 5000.0
+        var currentCashOutMult: Double? = null
+        var currentWinBanner: Double? = null
+        var betAccepted = false
+
+        val platform = InstrumentedPlatform(testScheduler) {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime,
+                packageName = "com.android.chrome",
+                phase = currentPhase,
+                ribbonMultipliers = currentRibbon,
+                balance = currentBalance,
+                cashedOutMultiplier = currentCashOutMult,
+                winBannerAmount = currentWinBanner,
+                autoCashOutState = SwitchState.ON,
+                autoCashOutTarget = 2.0,
+                stakeField = stakeTarget,
+                betButton = if (betAccepted || currentPhase != GamePhase.BETTING_OPEN) null else betTarget,
+                cancelButton = if (betAccepted) cancelTarget else null
+            )
+        }.apply {
+            focusedTarget = stakeTarget
+            onTapHook = { x, _ ->
+                if (x >= 450f && currentPhase == GamePhase.BETTING_OPEN) {
+                    betAccepted = true
+                    currentBalance -= (currentStakeText?.toDoubleOrNull() ?: 50.0)
+                }
+            }
+        }
+
+        val (db, repo, engine) = createEnv(testScheduler, platform)
+        try {
+            repo.ensureInitialized()
+            repo.saveConfig(
+                StrategyConfig(
+                    baseStake = 50.0,
+                    cashOutTarget = 2.0,
+                    afterLoss = AfterLossMode.DOUBLE,
+                    stopAfterLosses = 4,
+                    bettingMode = BettingMode.USE_STRATEGY_RULES,
+                    continuousRecoveryPinkAbove10x = false
+                ).normalized()
+            )
+            repo.saveCustomStrategy(blueStrategy())
+            engine.start()
+            runCurrent()
+            awaitEngineStarted(engine, testScheduler)
+
+            // LOSS SEQUENCE:
+            // 1. Game available -> passive baseline pre-edits base stake 50.00
+            testScheduler.advanceTimeBy(1000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals("50.00", platform.currentStakeText)
+
+            // 2. Multiplier detected (1.35x Blue) -> Ready to bet -> Bet #1 placed (50.00)
+            currentRibbon = listOf(1.35, 3.10, 4.20)
+            testScheduler.advanceTimeBy(1500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(1, platform.tapCoordinates.count { it.first >= 450f })
+            assertEquals("50.00", platform.currentStakeText)
+
+            // 3. Round enters IN_FLIGHT, then transitions to BETTING_OPEN 150ms BEFORE delayed crash chip arrives:
+            // engine must hold brief delayed-crash wait instead of betting prematurely at base stake!
+            currentPhase = GamePhase.IN_FLIGHT
+            testScheduler.advanceTimeBy(800L)
+            engine.handleScreenEvent(platform.scanScreen())
+            runCurrent()
+
+            betAccepted = false
+            currentPhase = GamePhase.BETTING_OPEN
+            testScheduler.advanceTimeBy(150L)
+            engine.handleScreenEvent(platform.scanScreen())
+            runCurrent()
+            assertEquals("Must NOT bet before delayed crash settles previous round", 1, platform.tapCoordinates.count { it.first >= 450f })
+
+            // 4. Delayed crash chip arrives (1.20x Blue) -> Verified loss -> Martingale doubles to 100.00 ->
+            // fast stake edit sets 100.00 -> next qualifying bet (#2) placed at 100.00!
+            currentRibbon = listOf(1.20, 1.35, 3.10)
+            testScheduler.advanceTimeBy(150L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(1, engine.state.value.consecutiveLosses)
+            assertEquals(100.0, engine.state.value.currentStake, 0.01)
+            assertEquals("100.00", platform.currentStakeText)
+            assertEquals(2, platform.tapCoordinates.count { it.first >= 450f })
+            assertEquals(100.0, repo.getGameSessionSnapshot()?.activeBet?.stake ?: -1.0, 0.01)
+
+            // WIN SEQUENCE:
+            // 5. Current recovery stake (100.00) -> Flight -> Verified win (2.50x + payout) ->
+            // progression resets to base stake (50.00) -> fast stake edit restores 50.00
+            currentPhase = GamePhase.IN_FLIGHT
+            testScheduler.advanceTimeBy(1000L)
+            engine.handleScreenEvent(platform.scanScreen())
+            runCurrent()
+
+            betAccepted = false
+            currentBalance += 200.0
+            currentCashOutMult = 2.00
+            currentWinBanner = 200.0
+            currentPhase = GamePhase.BETTING_OPEN
+            currentRibbon = listOf(2.50, 1.20, 1.35)
+            testScheduler.advanceTimeBy(1500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(0, engine.state.value.consecutiveLosses)
+            assertEquals(50.0, engine.state.value.currentStake, 0.01)
+            assertEquals("50.00", platform.currentStakeText)
+            assertEquals(2, platform.tapCoordinates.count { it.first >= 450f })
+
+            // 6. Next qualifying signal (1.18x Blue) -> bets restored base stake 50.00
+            currentCashOutMult = null
+            currentWinBanner = null
+            currentRibbon = listOf(1.18, 2.50, 1.20)
+            testScheduler.advanceTimeBy(1500L)
+            engine.handleScreenEvent(platform.scanScreen())
+            testScheduler.advanceUntilIdle()
+            assertEquals(3, platform.tapCoordinates.count { it.first >= 450f })
+            assertEquals(50.0, repo.getGameSessionSnapshot()?.activeBet?.stake ?: -1.0, 0.01)
+
+            engine.stopForExit()
+            runCurrent()
+        } finally {
+            db.close()
+        }
+    }
 }

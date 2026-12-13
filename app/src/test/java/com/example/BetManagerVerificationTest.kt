@@ -499,6 +499,7 @@ class BetManagerVerificationTest {
             val platform = FakeVerificationPlatform(clockMs = { testScheduler.currentTime })
             val stakeTarget = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "20.00", isEditable = true, isClickable = true)
             val betTarget = UiTarget("bet_btn", RectBounds(520, 1100, 980, 1240), text = "Bet 20.00 TZS", isClickable = true)
+            var currentBalance = 5000.0
             platform.focusedTarget = stakeTarget
             platform.confirmOnPoll = true
             platform.screenMapProvider = {
@@ -506,6 +507,7 @@ class BetManagerVerificationTest {
                     timestampMs = testScheduler.currentTime,
                     packageName = "com.android.chrome",
                     phase = GamePhase.BETTING_OPEN,
+                    balance = currentBalance,
                     autoCashOutState = SwitchState.OFF,
                     stakeField = stakeTarget,
                     betButton = betTarget
@@ -519,13 +521,14 @@ class BetManagerVerificationTest {
 
             // Baseline [1.68, 2.50]
             testScheduler.advanceTimeBy(1000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(1.68, engine.state.value.latestCrashMultiplier ?: 0.0, 0.001)
 
             // New crash 1.22x (<= 2.00 -> LOSS #1): Crash=1.22, pill[0]=1.22, Last=L, Stake=40.0
+            currentBalance -= 20.0
             testScheduler.advanceTimeBy(4000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(1.22, 1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(1.22, 1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(1.22, engine.state.value.latestCrashMultiplier ?: 0.0, 0.001)
             assertEquals(1.22, engine.state.value.recordedMultipliers.firstOrNull() ?: 0.0, 0.001)
@@ -533,8 +536,9 @@ class BetManagerVerificationTest {
             assertEquals(1, engine.state.value.consecutiveLosses)
 
             // New crash 1.11x (<= 2.00 -> LOSS #2): Crash=1.11, pill[0]=1.11, Last=L L, Stake=80.0
+            currentBalance -= 40.0
             testScheduler.advanceTimeBy(4000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(1.11, 1.22, 1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(1.11, 1.22, 1.68, 2.50), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(1.11, engine.state.value.latestCrashMultiplier ?: 0.0, 0.001)
             assertEquals(1.11, engine.state.value.recordedMultipliers.firstOrNull() ?: 0.0, 0.001)
@@ -544,8 +548,9 @@ class BetManagerVerificationTest {
             assertEquals(listOf(false, false), lastFive.mapNotNull { it.won })
 
             // Crash exactly 2.00x (Auto Cash Out OFF -> LOSS #3): hits stopAfterLosses=3 and stops immediately
+            currentBalance -= 80.0
             testScheduler.advanceTimeBy(4000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(2.00, 1.11, 1.22, 1.68), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(2.00, 1.11, 1.22, 1.68), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertFalse("Engine must stop immediately when consecutive losses reach limit", engine.state.value.isRunning)
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
@@ -556,16 +561,18 @@ class BetManagerVerificationTest {
             engine.start()
             runCurrent()
             testScheduler.advanceTimeBy(2000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(2.00, 1.11, 1.22, 1.68), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(2.00, 1.11, 1.22, 1.68), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
+            currentBalance -= 20.0
             testScheduler.advanceTimeBy(4000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(1.30, 2.00, 1.11, 1.22), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(1.30, 2.00, 1.11, 1.22), autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(40.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)
 
+            currentBalance += 40.0
             testScheduler.advanceTimeBy(4000L)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = listOf(2.01, 1.30, 2.00, 1.11), cashedOutMultiplier = 2.00, winBannerAmount = 80.0, autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = currentBalance, ribbonMultipliers = listOf(2.01, 1.30, 2.00, 1.11), cashedOutMultiplier = 2.00, winBannerAmount = 80.0, autoCashOutState = SwitchState.OFF, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(20.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
@@ -910,6 +917,7 @@ class BetManagerVerificationTest {
             val platform = FakeVerificationPlatform(clockMs = { testScheduler.currentTime })
             val stakeTarget = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "20.00", isEditable = true, isClickable = true)
             val betTarget = UiTarget("bet_btn", RectBounds(520, 1100, 980, 1240), text = "Bet 20.00 TZS", isClickable = true)
+            var currentBalance = 50000.0
             platform.focusedTarget = stakeTarget
             platform.confirmOnPoll = true
             platform.screenMapProvider = {
@@ -917,6 +925,7 @@ class BetManagerVerificationTest {
                     timestampMs = testScheduler.currentTime,
                     packageName = "com.android.chrome",
                     phase = GamePhase.BETTING_OPEN,
+                    balance = currentBalance,
                     stakeField = stakeTarget,
                     betButton = betTarget
                 )
@@ -943,6 +952,7 @@ class BetManagerVerificationTest {
                     timestampMs = testScheduler.currentTime,
                     packageName = "com.android.chrome",
                     phase = phase,
+                    balance = currentBalance,
                     ribbonMultipliers = ribbon,
                     winBannerAmount = winBannerAmount,
                     cashedOutMultiplier = cashedOutMultiplier,
@@ -978,6 +988,7 @@ class BetManagerVerificationTest {
             assertTrue(engine.hasActiveBetLock())
 
             // 4. Bet #1 settles LOSS at 1.25x (which ALSO triggers Bet #2 immediately at 2,000.00!)
+            currentBalance -= 1000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.25, 1.40, 5.10)))
             testScheduler.advanceUntilIdle()
@@ -987,6 +998,7 @@ class BetManagerVerificationTest {
             assertEquals(listOf("1000.00", "2000.00"), platform.setTextHistory)
 
             // 5. Bet #2 settles LOSS at 1.50x -> Bet #3 executes 4,000.00 immediately
+            currentBalance -= 2000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.50, 1.25, 1.40)))
             testScheduler.advanceUntilIdle()
@@ -996,6 +1008,7 @@ class BetManagerVerificationTest {
             assertEquals(listOf("1000.00", "2000.00", "4000.00"), platform.setTextHistory)
 
             // 6. Bet #3 settles LOSS at 1.80x -> Bet #4 executes 8,000.00 immediately (must NOT stop at 2 or 3!)
+            currentBalance -= 4000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.80, 1.50, 1.25)))
             testScheduler.advanceUntilIdle()
@@ -1006,6 +1019,7 @@ class BetManagerVerificationTest {
             assertEquals(listOf("1000.00", "2000.00", "4000.00", "8000.00"), platform.setTextHistory)
 
             // 7. Bet #4 settles LOSS at 1.15x -> hits stopAfterLosses=4 -> stops and resets to 1,000.00
+            currentBalance -= 8000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.15, 1.80, 1.50)))
             testScheduler.advanceUntilIdle()
@@ -1027,16 +1041,19 @@ class BetManagerVerificationTest {
             engine.handleScreenEvent(snapshot(listOf(1.30, 1.15, 1.80)))
             testScheduler.advanceUntilIdle()
             // Loss 1.45x -> Bet 2,000
+            currentBalance -= 1000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.45, 1.30, 1.15)))
             testScheduler.advanceUntilIdle()
             // Loss 1.60x -> Bet 4,000
+            currentBalance -= 2000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(1.60, 1.45, 1.30)))
             testScheduler.advanceUntilIdle()
             assertEquals(4000.0, engine.state.value.currentStake, 0.01)
 
             // Win at 2.60x (> 2.00x) with game win banner -> resets to 1,000 and 0 losses
+            currentBalance += 4000.0
             testScheduler.advanceTimeBy(4000L)
             engine.handleScreenEvent(snapshot(listOf(2.60, 1.60, 1.45), winBannerAmount = 8000.0, cashedOutMultiplier = 2.0))
             testScheduler.advanceUntilIdle()
@@ -1162,19 +1179,32 @@ class BetManagerVerificationTest {
             assertEquals(0, engine.state.value.consecutiveLosses)
 
             // Passive crash 1.10x opens next betting window; now allow confirmation and place ONE confirmed 1,000 bet
+            var confirmedBalance: Double? = 50000.0
+            platform.screenMapProvider = {
+                ScreenMap(
+                    timestampMs = testScheduler.currentTime,
+                    packageName = "com.android.chrome",
+                    phase = currentPhase,
+                    balance = confirmedBalance,
+                    ribbonMultipliers = currentRibbon,
+                    stakeField = stakeTarget,
+                    betButton = if (currentPhase == GamePhase.BETTING_OPEN) betTarget else null
+                )
+            }
             platform.confirmOnPoll = true
             currentPhase = GamePhase.BETTING_OPEN
             currentRibbon = listOf(1.10, 1.20, 2.50)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = currentRibbon, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = confirmedBalance, ribbonMultipliers = currentRibbon, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertTrue(engine.hasActiveBetLock())
             assertEquals(1000.0, engine.state.value.currentStake, 0.01)
             assertEquals(0, engine.state.value.consecutiveLosses)
 
             // Batch of 2 new crashes [1.30, 1.40] arrives -> confirms active bet settled ONCE (1000 -> 2000, not 4000!)
+            confirmedBalance = 49000.0
             testScheduler.advanceTimeBy(4000L)
             currentRibbon = listOf(1.30, 1.40, 1.10, 1.20)
-            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, ribbonMultipliers = currentRibbon, stakeField = stakeTarget, betButton = betTarget))
+            engine.handleScreenEvent(ScreenMap(timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN, balance = confirmedBalance, ribbonMultipliers = currentRibbon, stakeField = stakeTarget, betButton = betTarget))
             testScheduler.advanceUntilIdle()
             assertEquals(2000.0, engine.state.value.currentStake, 0.01)
             assertEquals(1, engine.state.value.consecutiveLosses)

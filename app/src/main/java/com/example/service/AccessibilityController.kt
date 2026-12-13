@@ -300,7 +300,7 @@ object AccessibilityController {
             plusStepper = plusStepper
         )
 
-        val fullUrl = extractFullUrl(visibleNodes)
+        val fullUrl = extractFullUrl(visibleNodes, isBrowser = isBrowserPackage(packageName))
         val platformHost = extractPlatformHost(fullUrl, visibleNodes, packageName)
         val siteUrl = detectSiteUrl(visibleNodes, fullUrl, platformHost)
         val gameName = detectGameName(visibleNodes, fullUrl)
@@ -1079,7 +1079,7 @@ object AccessibilityController {
         return parseNumericValue(target.primaryText()) != null || target.hintText.isNotBlank()
     }
 
-    private fun extractFullUrl(nodes: List<ScannedNode>): String? {
+    private fun extractFullUrl(nodes: List<ScannedNode>, isBrowser: Boolean = false): String? {
         val addressBarNode = nodes.firstOrNull { node ->
             val id = node.target.viewId.lowercase()
             (id.contains("url_bar") ||
@@ -1092,9 +1092,20 @@ object AccessibilityController {
         val addressText = addressBarNode?.target?.primaryText()?.trim().orEmpty()
         normalizeObservedUrl(addressText)?.let { return it }
 
+        val providerOrAssetHostHints = listOf(
+            "spribe", "smartsoft", "pragmatic", "evolution", "bgaming",
+            "endorphina", "cdn.", "assets.", "static."
+        )
         val explicitHttpNode = nodes.firstOrNull { node ->
             val raw = node.target.primaryText().trim()
-            !raw.contains(' ') && (raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true))
+            if (raw.contains(' ')) return@firstOrNull false
+            if (!raw.startsWith("https://", ignoreCase = true) && !raw.startsWith("http://", ignoreCase = true)) {
+                return@firstOrNull false
+            }
+            if (!isBrowser) return@firstOrNull true
+            val host = raw.substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
+            val matchesKnownBrand = KNOWN_PLATFORM_BRANDS.any { host.contains(it) }
+            matchesKnownBrand || providerOrAssetHostHints.none { host.contains(it) }
         }
         return explicitHttpNode?.target?.primaryText()?.trim()?.let { normalizeObservedUrl(it) }
     }
@@ -1234,11 +1245,6 @@ object AccessibilityController {
                     id.contains("pin") || hint.contains("enter pin")
                 )
         }
-        val hasLobbyCards = texts.count {
-            it == "aviator" || it == "jetx" || it == "spaceman" || it == "plinko" || it == "mines" ||
-                it.contains("crash games") || it.contains("casino")
-        } >= 2 || urlLower.contains("/casino") || urlLower.contains("/games") || urlLower.contains("/crash")
-
         val isLoginUrl = urlLower.contains("/login") || urlLower.contains("/signin") || urlLower.contains("/sign-in") || urlLower.contains("/auth")
         val hasLoginCopy = joined.contains("session expired") ||
             joined.contains("please log in") ||
@@ -1256,6 +1262,21 @@ object AccessibilityController {
             val h = node.target.hintText.lowercase()
             t.contains("phone number") || h.contains("phone") || t.contains("username") || h.contains("username") || t.contains("password")
         }
+
+        val isExplicitGameUrl = (urlLower.contains("aviator") ||
+            urlLower.contains("jetx") ||
+            urlLower.contains("spaceman")) &&
+            !urlLower.contains("/casino") &&
+            !urlLower.contains("/games") &&
+            !urlLower.contains("/crash") &&
+            !urlLower.contains("/lobby") &&
+            !isLoginUrl
+        val hasLobbyCards = !isExplicitGameUrl && (
+            texts.count {
+                it == "aviator" || it == "jetx" || it == "spaceman" || it == "plinko" || it == "mines" ||
+                    it.contains("crash games") || it.contains("casino")
+            } >= 2 || urlLower.contains("/casino") || urlLower.contains("/games") || urlLower.contains("/crash")
+            )
 
         if (isLoginUrl || hasPasswordInput || hasLoginCopy || (hasLoginButton && hasCredentialPrompt) || (hasLoginButton && !hasLobbyCards)) {
             return PlatformScreenType.LOGIN_SCREEN
@@ -1276,7 +1297,7 @@ object AccessibilityController {
             return PlatformScreenType.LOADING_OR_ERROR
         }
 
-        if (hasLobbyCards || joined.contains("popular games") || joined.contains("all games") || joined.contains("virtuals")) {
+        if (hasLobbyCards || (!isExplicitGameUrl && (joined.contains("popular games") || joined.contains("all games") || joined.contains("virtuals")))) {
             return PlatformScreenType.GAME_LOBBY
         }
 
@@ -1291,7 +1312,7 @@ object AccessibilityController {
 
         val urlPath = fullUrl?.substringAfter("://", "")?.substringAfter('/', "")?.substringBefore('?').orEmpty()
         val isHomeUrl = !fullUrl.isNullOrBlank() && (urlPath.isBlank() || urlPath == "home" || urlPath == "en" || urlPath == "sports")
-        if (isHomeUrl || texts.any { it == "home" || it == "sports" || it == "deposit" || it == "promotions" }) {
+        if (isHomeUrl || (!isExplicitGameUrl && texts.any { it == "home" || it == "sports" || it == "deposit" || it == "promotions" })) {
             return PlatformScreenType.PLATFORM_HOME
         }
 

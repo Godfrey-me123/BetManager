@@ -216,7 +216,12 @@ class AndroidAccessibilityPlatform(
     }
 
     private fun captureCurrentNodes(): Triple<String, List<ScannedNode>, Boolean> {
-        val windows = service.windows.orEmpty()
+        val windows = service.windows.orEmpty().sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                .thenByDescending { it.isFocused }
+                .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .thenByDescending { it.layer }
+        )
         val hasIme = windows.any { isVisibleImeWindow(it) }
         val roots = windows.mapNotNull { it.root }
             .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
@@ -335,6 +340,7 @@ class AndroidAccessibilityPlatform(
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 ?: findFocusedEditableFallback(root)
                 ?: continue
+            runCatching { focused.refresh() }
             val id = "focused_${System.nanoTime()}"
             nodeRegistry[id] = focused
             val rect = Rect().also(focused::getBoundsInScreen)
@@ -1351,7 +1357,7 @@ class AutoTouchDriver(
             var focused = platform.findFocusedInput()
             if (!isFocusMatchingField(focused, fieldBounds, fieldBounds, platform.hasImeWindow())) {
                 if (platform.performFocus(initialTarget.nodeId)) {
-                    delay(10L)
+                    delay(8L)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
                     }
@@ -1365,7 +1371,7 @@ class AutoTouchDriver(
                 else -> null
             }
             if (fastTargetId != null && !shouldYield() && platform.performSetText(fastTargetId, formattedText)) {
-                for (fastWait in longArrayOf(12L, 25L, 40L)) {
+                for (fastWait in longArrayOf(8L, 18L, 28L)) {
                     delay(fastWait)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
@@ -1373,7 +1379,7 @@ class AutoTouchDriver(
                     val curFocused = platform.findFocusedInput()
                     var textNow = curFocused?.primaryText().orEmpty()
                     var parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
-                    if ((parsed == null || abs(parsed - expectedValue) > tolerance) && fastWait >= 25L) {
+                    if ((parsed == null || abs(parsed - expectedValue) > tolerance) && fastWait >= 18L) {
                         val scannedText = findNodeMatchingBounds(fieldBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
                         if (scannedText.isNotBlank()) {
                             textNow = scannedText
@@ -1386,7 +1392,7 @@ class AutoTouchDriver(
                     }
                 }
                 if (!shouldYield() && compactWholeText != null && platform.performSetText(fastTargetId, compactWholeText)) {
-                    for (compactWait in longArrayOf(15L, 30L)) {
+                    for (compactWait in longArrayOf(12L, 20L)) {
                         delay(compactWait)
                         if (shouldYield()) {
                             return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
@@ -1441,14 +1447,14 @@ class AutoTouchDriver(
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason, usedTouchTap = true)
             }
-            delay(20L)
+            delay(15L)
             if (shouldYield()) {
                 return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
             }
 
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(20L)
+                delay(15L)
                 if (shouldYield()) {
                     return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
                 }
@@ -1462,7 +1468,7 @@ class AutoTouchDriver(
                 val fallbackNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() } ?: initialTarget.nodeId
                 if (fallbackNodeId.isNotBlank()) {
                     platform.performFocus(fallbackNodeId)
-                    delay(15L)
+                    delay(12L)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
                     }
@@ -1512,7 +1518,7 @@ class AutoTouchDriver(
                 activeNodeId = retryNodeId
             }
 
-            for (pollWait in longArrayOf(15L, 25L, 35L, 45L)) {
+            for (pollWait in longArrayOf(10L, 18L, 25L, 35L)) {
                 delay(pollWait)
                 if (shouldYield()) {
                     return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
@@ -1531,7 +1537,7 @@ class AutoTouchDriver(
             }
 
             if (attempt == 1 && !shouldYield() && compactWholeText != null && platform.performSetText(activeNodeId, compactWholeText)) {
-                for (compactWait in longArrayOf(15L, 30L)) {
+                for (compactWait in longArrayOf(12L, 20L)) {
                     delay(compactWait)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
@@ -1551,7 +1557,7 @@ class AutoTouchDriver(
             }
 
             if (attempt == 1) {
-                delay(25L)
+                delay(20L)
             }
         }
 
@@ -1639,8 +1645,8 @@ class AutoTouchDriver(
     ).scan
 
     suspend fun closeKeyboardAndWaitLayoutSettleDetailed(
-        settleIntervalMs: Long = 120L,
-        timeoutMs: Long = 1500L,
+        settleIntervalMs: Long = 10L,
+        timeoutMs: Long = 300L,
         preferredBetPanelBounds: RectBounds? = null,
         preKeyboardBetBounds: RectBounds? = null
     ): LayoutSettleResult {
@@ -1649,8 +1655,9 @@ class AutoTouchDriver(
             performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
             imeDismissAttempts++
         }
-        val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(20L), 40L)
+        val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(10L), 20L)
         val deadline = platform.currentTimeMs() + timeoutMs
+        var lastSettlingBounds: RectBounds? = null
 
         while (true) {
             val scan = platform.scanScreenWithPanel(preferredBetPanelBounds)
@@ -1684,10 +1691,22 @@ class AutoTouchDriver(
                 if (preKeyboardBetBounds != null && liveBetBounds != null &&
                     !boundsWithinTolerance(liveBetBounds, preKeyboardBetBounds, 16)
                 ) {
-                    return LayoutSettleResult(
-                        scan = null,
-                        failureReason = "Bet button moved >16px after keyboard close"
-                    )
+                    // Keyboard dismissal animation may momentarily shift the layout >16px before settling.
+                    // Accept once two consecutive post-IME scans agree within 16px, or fail only at deadline.
+                    val settledBetweenScans = lastSettlingBounds?.let { prev ->
+                        boundsWithinTolerance(liveBetBounds, prev, 16)
+                    } == true
+                    if (!settledBetweenScans) {
+                        lastSettlingBounds = liveBetBounds
+                        if (platform.currentTimeMs() >= deadline) {
+                            return LayoutSettleResult(
+                                scan = null,
+                                failureReason = "Bet button moved >16px after keyboard close"
+                            )
+                        }
+                        delay(effectivePollDelayMs)
+                        continue
+                    }
                 }
                 return LayoutSettleResult(scan = scan)
             }

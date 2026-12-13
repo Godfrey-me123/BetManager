@@ -413,7 +413,7 @@ class TimedAutoCashOutTest {
         rawDb.close()
 
         val migratedRoom = Room.databaseBuilder(app, BetManagerDatabase::class.java, dbName)
-            .addMigrations(BetManagerDatabase.MIGRATION_6_7)
+            .addMigrations(BetManagerDatabase.MIGRATION_6_7, BetManagerDatabase.MIGRATION_7_8)
             .allowMainThreadQueries()
             .setQueryExecutor(Runnable::run)
             .setTransactionExecutor(Runnable::run)

@@ -33,7 +33,7 @@ data class RecoveryEvaluation(
 class GameSessionRecoveryManager {
 
     companion object {
-        const val CONFIRM_MISSING_MS = 650L
+        const val CONFIRM_MISSING_MS = 2_000L
         const val MAX_CONFIRM_MISSING_MS = 1_200L
         const val LOADING_GRACE_MS = 2_000L
         const val RETRY_COOLDOWN_MS = 1_000L
@@ -194,8 +194,10 @@ class GameSessionRecoveryManager {
             val wasAway = saved.recoveryState != GameRecoveryState.SESSION_ACTIVE &&
                 saved.recoveryState != GameRecoveryState.IDLE
             val verifiedUrl = map.fullUrl?.takeIf { isValidGameUrlForSession(it, saved) } ?: saved.fullGameUrl
+            val isProviderHost = map.platformHost != null && listOf("spribe", "smartsoft", "pragmatic", "evolution", "bgaming", "endorphina", "launch.", "cdn.", "assets.", "static.").any { map.platformHost.lowercase(Locale.US).contains(it) }
+            val effectivePlatformHost = if (isProviderHost) saved.platformHost else (map.platformHost ?: saved.platformHost)
             val restored = saved.copy(
-                platformHost = map.platformHost ?: saved.platformHost,
+                platformHost = effectivePlatformHost,
                 fullGameUrl = verifiedUrl,
                 recoveryState = GameRecoveryState.SESSION_ACTIVE,
                 recoveryStatusMessage = if (wasAway) "Session resumed" else "",
@@ -211,27 +213,60 @@ class GameSessionRecoveryManager {
                 updatedSnapshot = restored,
                 recoveryState = GameRecoveryState.SESSION_ACTIVE,
                 statusMessage = if (wasAway) "Session resumed" else null,
-                blockAutoBet = false,
+                blockAutoBet = wasAway,
                 pauseCrashTracking = false,
                 suppressStaleBetClear = false,
-                justRecoveredGame = false,
+                justRecoveredGame = wasAway,
                 logMessage = if (wasAway) "Returned to game: ${saved.gameTitle} on ${saved.siteName}" else null,
                 logCategory = LogCategory.DETECTION
             )
         }
 
-        // Same platform is in foreground, but selected game is missing -> pause betting/tracking passively
+        // Same platform is in foreground, but selected game is missing -> confirm transient/ambiguous frames before declaring GAME_MISSING
         val screenType = classifyEffectiveScreen(map, wrongGameActive)
-        val missingSince = if (saved.recoveryState == GameRecoveryState.GAME_MISSING && saved.gameMissingSinceMs > 0L) {
+        val missingSince = if (saved.gameMissingSinceMs > 0L) {
             saved.gameMissingSinceMs
         } else {
             eventTimeMs
         }
-        val scans = if (saved.recoveryState == GameRecoveryState.GAME_MISSING) {
-            saved.missingScanCount + 1
-        } else {
-            1
+        val scans = saved.missingScanCount + 1
+        val missingElapsedMs = (eventTimeMs - missingSince).coerceAtLeast(0L)
+        val explicitNonGameUrl = !map.fullUrl.isNullOrBlank() && !isValidGameUrlForSession(map.fullUrl, saved)
+        val definitiveNonGame = wrongGameActive ||
+            map.platformScreenType in setOf(
+                PlatformScreenType.LOGIN_SCREEN,
+                PlatformScreenType.GAME_LOBBY,
+                PlatformScreenType.PLATFORM_HOME,
+                PlatformScreenType.LOADING_OR_ERROR
+            ) ||
+            screenType in setOf(
+                PlatformScreenType.LOGIN_SCREEN,
+                PlatformScreenType.GAME_LOBBY,
+                PlatformScreenType.PLATFORM_HOME,
+                PlatformScreenType.LOADING_OR_ERROR
+            ) ||
+            explicitNonGameUrl
+
+        if (!definitiveNonGame &&
+            saved.recoveryState == GameRecoveryState.SESSION_ACTIVE &&
+            (scans < 2 || missingElapsedMs < CONFIRM_MISSING_MS)
+        ) {
+            val pendingConfirmSnap = saved.copy(
+                gameMissingSinceMs = missingSince,
+                missingScanCount = scans,
+                updatedAtMs = eventTimeMs
+            )
+            return RecoveryEvaluation(
+                updatedSnapshot = pendingConfirmSnap,
+                recoveryState = GameRecoveryState.SESSION_ACTIVE,
+                statusMessage = null,
+                blockAutoBet = true,
+                pauseCrashTracking = false,
+                suppressStaleBetClear = true,
+                logMessage = null
+            )
         }
+
         val statusMsg = when {
             screenType == PlatformScreenType.LOGIN_SCREEN -> "Waiting for login"
             else -> "Left game screen - ${saved.gameTitle}"
@@ -285,6 +320,9 @@ class GameSessionRecoveryManager {
             if (savedBrand != null && currentBrand != null) {
                 return savedBrand == currentBrand
             }
+            if (map.gameWindowFound && !isWrongGameActive(saved, map)) {
+                return true
+            }
             // Different explicit website host (e.g. google.com, youtube.com, sportybet.com) -> left platform
             return false
         }
@@ -301,17 +339,18 @@ class GameSessionRecoveryManager {
                 return true
             }
             val otherBrand = KNOWN_BRANDS.firstOrNull { it != savedBrand && combinedTexts.contains(it) }
-            if (otherBrand != null) {
+            if (otherBrand != null && !map.gameWindowFound) {
                 return false
             }
         }
 
-        if (map.gameWindowFound && (saved.siteName.isBlank() || map.siteUrl.equals(saved.siteName, ignoreCase = true))) {
+        if (map.gameWindowFound && !isWrongGameActive(saved, map)) {
             return true
         }
 
-        return map.platformScreenType != PlatformScreenType.UNKNOWN &&
-            (saved.siteName.isBlank() || map.siteUrl.equals(saved.siteName, ignoreCase = true))
+        return map.platformScreenType != PlatformScreenType.UNKNOWN ||
+            saved.siteName.isBlank() ||
+            map.siteUrl.equals(saved.siteName, ignoreCase = true)
     }
 
     fun isWrongGameActive(saved: GameSessionSnapshot, map: ScreenMap): Boolean {
@@ -344,7 +383,7 @@ class GameSessionRecoveryManager {
         return false
     }
 
-    private fun isSafeRecoveryTarget(target: UiTarget, map: ScreenMap?): Boolean {
+    private fun isSafeRecoveryTarget(target: UiTarget, map: ScreenMap?, saved: GameSessionSnapshot? = null): Boolean {
         if (!target.isVisible || !target.isEnabled || target.bounds.isEmpty || target.isEditable) return false
         val viewLower = target.viewId.lowercase(Locale.US)
         if (viewLower.contains("url_bar") || viewLower.contains("omnibox") || viewLower.contains("address")) {
@@ -356,6 +395,20 @@ class GameSessionRecoveryManager {
         if (map != null) {
             if (map.exitControlTargets.any { it.bounds.overlaps(target.bounds) }) {
                 return false
+            }
+            if (saved != null && saved.suspectedExitNormX >= 0f && saved.suspectedExitGameId.isNotBlank() &&
+                saved.suspectedExitGameId.equals(saved.gameId, ignoreCase = true) && map.viewportBounds != null
+            ) {
+                val vp = map.viewportBounds
+                val cx = target.bounds.centerX
+                val cy = target.bounds.centerY
+                val normX = (cx - vp.left).toFloat() / vp.width.coerceAtLeast(1)
+                val normY = (cy - vp.top).toFloat() / vp.height.coerceAtLeast(1)
+                if (kotlin.math.abs(normX - saved.suspectedExitNormX) < 0.08f &&
+                    kotlin.math.abs(normY - saved.suspectedExitNormY) < 0.08f
+                ) {
+                    return false
+                }
             }
         }
         return true
@@ -376,7 +429,7 @@ class GameSessionRecoveryManager {
         val excludedPeers = CONFLICTING_GAME_NAMES.filter { it != targetId && !targetTitle.contains(it) }
 
         val eligible = targets.filter { t ->
-            if (!isSafeRecoveryTarget(t, map)) return@filter false
+            if (!isSafeRecoveryTarget(t, map, saved)) return@filter false
             val label = t.primaryText().trim()
             val lower = label.lowercase(Locale.US)
             if (lower.isBlank()) return@filter false

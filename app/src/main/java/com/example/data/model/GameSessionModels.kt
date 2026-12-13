@@ -166,6 +166,9 @@ data class GameSessionSnapshot(
     val gameMissingSinceMs: Long = 0L,
     val missingScanCount: Int = 0,
     val lastActiveGameSeenAtMs: Long = 0L,
+    val suspectedExitNormX: Float = -1f,
+    val suspectedExitNormY: Float = -1f,
+    val suspectedExitGameId: String = "",
     val updatedAtMs: Long = 0L
 ) {
     val hasIdentifiedGameAndPlatform: Boolean
@@ -215,6 +218,9 @@ data class GameSessionSnapshot(
         put("gameMissingSinceMs", gameMissingSinceMs)
         put("missingScanCount", missingScanCount)
         put("lastActiveGameSeenAtMs", lastActiveGameSeenAtMs)
+        put("suspectedExitNormX", suspectedExitNormX.toDouble())
+        put("suspectedExitNormY", suspectedExitNormY.toDouble())
+        put("suspectedExitGameId", suspectedExitGameId)
         put("updatedAtMs", updatedAtMs)
     }.toString()
 
@@ -274,6 +280,9 @@ data class GameSessionSnapshot(
                     gameMissingSinceMs = obj.optLong("gameMissingSinceMs", 0L),
                     missingScanCount = obj.optInt("missingScanCount", 0),
                     lastActiveGameSeenAtMs = obj.optLong("lastActiveGameSeenAtMs", 0L),
+                    suspectedExitNormX = obj.optDouble("suspectedExitNormX", -1.0).toFloat(),
+                    suspectedExitNormY = obj.optDouble("suspectedExitNormY", -1.0).toFloat(),
+                    suspectedExitGameId = obj.optString("suspectedExitGameId", ""),
                     updatedAtMs = obj.optLong("updatedAtMs", 0L)
                 )
             }.getOrNull()

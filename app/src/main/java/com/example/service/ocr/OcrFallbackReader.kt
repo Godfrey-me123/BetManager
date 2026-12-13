@@ -64,11 +64,19 @@ class OcrFallbackReader(
         ) {
             return false
         }
+        val missingPhaseMultiplier = when (map.phase) {
+            com.example.service.GamePhase.IN_FLIGHT -> map.liveMultiplier == null
+            com.example.service.GamePhase.CRASHED ->
+                map.lastCrashMultiplier == null && map.liveMultiplier == null
+            com.example.service.GamePhase.BETTING_OPEN ->
+                (map.betButton == null && map.cancelButton == null && map.liveMultiplier == null) ||
+                    (map.ribbonMultipliers.isEmpty() && map.lastCrashMultiplier == null)
+            com.example.service.GamePhase.UNKNOWN -> true
+        }
         return map.balance == null ||
             map.autoCashOutState == SwitchState.UNREADABLE ||
             (map.autoCashOutState == SwitchState.ON && map.autoCashOutTarget == null) ||
-            map.liveMultiplier == null ||
-            map.phase == com.example.service.GamePhase.UNKNOWN
+            missingPhaseMultiplier
     }
 
     suspend fun capture(): OcrFrame? {

@@ -418,7 +418,8 @@ class ContinuousRecoveryVerificationTest {
                 BetManagerDatabase.MIGRATION_2_3,
                 BetManagerDatabase.MIGRATION_3_4,
                 BetManagerDatabase.MIGRATION_5_6,
-                BetManagerDatabase.MIGRATION_6_7
+                BetManagerDatabase.MIGRATION_6_7,
+                BetManagerDatabase.MIGRATION_7_8
             )
             .allowMainThreadQueries()
             .build()

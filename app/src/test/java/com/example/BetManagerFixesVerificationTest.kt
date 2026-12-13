@@ -967,12 +967,14 @@ class BetManagerFixesVerificationTest {
         var currentRibbon = listOf(3.10, 4.20)
         var currentWinBanner: Double? = null
         var currentCashOutMult: Double? = null
+        var currentBalance = 5000.0
         var betAccepted = false
         val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
             ScreenMap(
                 timestampMs = testScheduler.currentTime,
                 packageName = "com.android.chrome",
                 phase = currentPhase,
+                balance = currentBalance,
                 ribbonMultipliers = currentRibbon,
                 winBannerAmount = currentWinBanner,
                 cashedOutMultiplier = currentCashOutMult,
@@ -987,6 +989,7 @@ class BetManagerFixesVerificationTest {
             onTapDispatched = { x, _ ->
                 if (x >= 450f && currentPhase == GamePhase.BETTING_OPEN) {
                     betAccepted = true
+                    currentBalance -= (currentStakeText?.toDoubleOrNull() ?: 100.0)
                 }
             }
         }
@@ -1024,6 +1027,9 @@ class BetManagerFixesVerificationTest {
                 cashMult: Double? = null
             ) {
                 betAccepted = false
+                if (winBanner != null) {
+                    currentBalance += winBanner
+                }
                 currentPhase = GamePhase.BETTING_OPEN
                 currentRibbon = ribbon
                 currentWinBanner = winBanner
@@ -1101,12 +1107,14 @@ class BetManagerFixesVerificationTest {
         var currentLiveMult: Double? = null
         var currentCashOutMult: Double? = null
         var currentWinBanner: Double? = null
+        var currentBalance = 5000.0
         var betAccepted = false
         val platform = ScriptedPlatform(clockMs = { testScheduler.currentTime }) {
             ScreenMap(
                 timestampMs = testScheduler.currentTime,
                 packageName = "com.android.chrome",
                 phase = currentPhase,
+                balance = currentBalance,
                 liveMultiplier = currentLiveMult,
                 ribbonMultipliers = currentRibbon,
                 cashedOutMultiplier = currentCashOutMult,
@@ -1122,6 +1130,7 @@ class BetManagerFixesVerificationTest {
             onTapDispatched = { x, _ ->
                 if (x >= 450f && currentPhase == GamePhase.BETTING_OPEN) {
                     betAccepted = true
+                    currentBalance -= (currentStakeText?.toDoubleOrNull() ?: 50.0)
                 }
             }
         }
@@ -1210,6 +1219,7 @@ class BetManagerFixesVerificationTest {
             currentLiveMult = null
             currentCashOutMult = 2.20
             currentWinBanner = 220.0
+            currentBalance += 220.0
             currentRibbon = listOf(2.95, 1.45, 1.40)
             testScheduler.advanceTimeBy(1500L)
             engine.handleScreenEvent(platform.scanScreen())

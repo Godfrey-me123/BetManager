@@ -26,6 +26,7 @@ import com.example.service.ScreenMap
 import com.example.service.StrategyNotificationManager
 import com.example.service.SwitchState
 import com.example.service.TouchAuditDecision
+import com.example.service.TouchActionType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -209,6 +210,9 @@ class AutomationEngine(
     private var preTapRetryRoundKey: String? = null
     private var preTapRetryCount: Int = 0
     private var lastDelayedCrashRescanKey: String? = null
+    private var delayedCrashRescanJob: kotlinx.coroutines.Job? = null
+    private var lastTransientDomRescanKey: String? = null
+    private var transientDomRescanJob: kotlinx.coroutines.Job? = null
     private var previousPhase: GamePhase = GamePhase.UNKNOWN
     private var roundCounter: Long = 0L
     private var roundEpochCounter: Long = 0L
@@ -1234,7 +1238,7 @@ class AutomationEngine(
             if (_state.value.isRunning && !isTestCoroutineScope()) {
                 currentScheduler.startHeartbeat(
                     scope = scope,
-                    intervalMs = config.scanHeartbeatMs,
+                    intervalMs = minOf(config.scanHeartbeatMs, 1000L),
                     preferredBetPanelBoundsProvider = { calibratedBetBounds ?: calibratedHandBounds },
                     preferredCashOutPanelBoundsProvider = { activeCashOutScanBounds() },
                     activeRecoveryProvider = { hasActiveRecoveryFlow() },
@@ -1279,6 +1283,11 @@ class AutomationEngine(
         preTapRetryRoundKey = null
         preTapRetryCount = 0
         lastDelayedCrashRescanKey = null
+        delayedCrashRescanJob?.cancel()
+        delayedCrashRescanJob = null
+        lastTransientDomRescanKey = null
+        transientDomRescanJob?.cancel()
+        transientDomRescanJob = null
         exitAlarmTriggeredForDeparture = false
         stopOwnExitAlarmIfRinging()
         activeSessionSnapshot = activeSessionSnapshot?.copy(
@@ -1349,6 +1358,12 @@ class AutomationEngine(
         lastBetTapAtEventMs = 0L
         preTapRetryRoundKey = null
         preTapRetryCount = 0
+        lastDelayedCrashRescanKey = null
+        delayedCrashRescanJob?.cancel()
+        delayedCrashRescanJob = null
+        lastTransientDomRescanKey = null
+        transientDomRescanJob?.cancel()
+        transientDomRescanJob = null
         lastUnverifiedLogSignature = null
         crashTracker.resetSession()
         patternAlertManager?.clearNotifications()
@@ -1409,6 +1424,8 @@ class AutomationEngine(
                 preTapRetryRoundKey = null
                 preTapRetryCount = 0
                 lastDelayedCrashRescanKey = null
+                delayedCrashRescanJob?.cancel()
+                delayedCrashRescanJob = null
                 driver?.clearDebounceGroup("bet")
                 isBetActionPending = false
                 isCashOutActionPending = false
@@ -1516,6 +1533,48 @@ class AutomationEngine(
         }
     }
 
+    private fun isBetAlreadyCashedOut(
+        bet: ActiveBetRecord,
+        map: ScreenMap
+    ): Boolean {
+        val betIsCurrentActive = activeBet?.roundSignature == bet.roundSignature
+        val currentScreenGameId = resolveScreenGameId(map)
+        val canClaimLiveBanners = if (betIsCurrentActive) {
+            sawFlightOrCrashAfterBet || map.phase == GamePhase.IN_FLIGHT || map.phase == GamePhase.CRASHED
+        } else {
+            val activeClaims = activeBet != null &&
+                (sawFlightOrCrashAfterBet || map.phase == GamePhase.IN_FLIGHT || map.phase == GamePhase.CRASHED)
+            !activeClaims && bet.canClaimScreenBanner &&
+                pendingSettlementBets.lastOrNull {
+                    it.canClaimScreenBanner && betMatchesScreenGame(it, currentScreenGameId)
+                }?.roundSignature == bet.roundSignature
+        }
+        val executedCashOut = synchronized(timedStateLock) {
+            bet.roundSignature in cashOutExecutedSignatures
+        }
+        val hasCashOutMarker = bet.observedCashOutMultiplier != null ||
+            bet.observedWinAmount != null ||
+            executedCashOut ||
+            (canClaimLiveBanners && (map.cashedOutMultiplier != null || map.winBannerAmount != null))
+        if (hasCashOutMarker) return true
+
+        val allowBalCheck = if (betIsCurrentActive) {
+            sawFlightOrCrashAfterBet ||
+                map.phase == GamePhase.IN_FLIGHT ||
+                map.phase == GamePhase.CRASHED ||
+                pendingSettlementBets.isEmpty()
+        } else {
+            true
+        }
+        if (!allowBalCheck) return false
+        val obsBal = map.balance ?: bet.latestObservedBalance ?: return false
+        val balAfter = bet.balanceAfterConfirm
+        if (balAfter != null && (obsBal - balAfter) >= bet.stake * 1.01) return true
+        val balBefore = bet.balanceBeforeBet
+        if (balBefore != null && (obsBal - balBefore) > 0.05) return true
+        return false
+    }
+
     /**
      * Releases leftover activeBet / lockedRoundKey when the live game UI or phase transition
      * confirms no bet is currently active (e.g., Cancel is gone & Bet is enabled in BETTING_OPEN,
@@ -1547,6 +1606,9 @@ class AutomationEngine(
         // If Cancel button is actively visible for the panel, the bet is genuinely still active.
         if (map.cancelButton != null) return false
 
+        val alreadyCashedOut = liveActive != null &&
+            isBetAlreadyCashedOut(liveActive, map) &&
+            map.cashOutButton == null
         val refTs = activeBet?.placedAtMs ?: lockedAtMs
         val elapsedMs = if (refTs > 0L) nowMs - refTs else Long.MAX_VALUE
         val transitionedToNewBetting = map.phase == GamePhase.BETTING_OPEN &&
@@ -1557,10 +1619,11 @@ class AutomationEngine(
             !betBtnLower.contains("cash")
         val openBetButtonProvesIdle = map.phase == GamePhase.BETTING_OPEN &&
             betBtnLooksLikeActualBet &&
-            (activeBet == null || sawFlightOrCrashAfterBet || forceRecoveredCheck || elapsedMs >= 2_500L)
+            (activeBet == null || sawFlightOrCrashAfterBet || alreadyCashedOut || forceRecoveredCheck || elapsedMs >= 2_500L)
         val canvasFallbackCleared = map.betButton == null &&
             map.phase != GamePhase.IN_FLIGHT &&
-            ((activeBet == null || sawFlightOrCrashAfterBet && map.phase == GamePhase.BETTING_OPEN) || elapsedMs >= 6_000L)
+            map.cashOutButton == null &&
+            ((activeBet == null || ((sawFlightOrCrashAfterBet || alreadyCashedOut) && map.phase == GamePhase.BETTING_OPEN)) || elapsedMs >= 6_000L)
 
         if (transitionedToNewBetting || openBetButtonProvesIdle || canvasFallbackCleared) {
             val currentActive = activeBet
@@ -1569,10 +1632,12 @@ class AutomationEngine(
                     lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, currentActive.roundEpochId)
                 }
                 if (sawCancelOrFlightAfterBet || transitionedToNewBetting || forceRecoveredCheck || elapsedMs >= 1_500L) {
-                    val waitForCrashRead = transitionedToNewBetting ||
-                        forceRecoveredCheck ||
-                        sawFlightOrCrashAfterBet ||
-                        (openBetButtonProvesIdle && elapsedMs >= 2_500L)
+                    val waitForCrashRead = !alreadyCashedOut && (
+                        transitionedToNewBetting ||
+                            forceRecoveredCheck ||
+                            sawFlightOrCrashAfterBet ||
+                            (openBetButtonProvesIdle && elapsedMs >= 2_500L)
+                        )
                     upsertPendingBet(
                         currentActive.copy(
                             createdAtMs = pendingTimestampMs,
@@ -1581,6 +1646,8 @@ class AutomationEngine(
                         )
                     )
                 }
+            } else if (roundEpochCounter > 0L && (transitionedToNewBetting || forceRecoveredCheck || sawFlightOrCrashAfterBet || (openBetButtonProvesIdle && elapsedMs >= 2_500L))) {
+                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, roundEpochCounter)
             }
             if (!sawFlightOrCrashAfterBet && !transitionedToNewBetting && !forceRecoveredCheck) {
                 lastBetTapRoundKey = computeRoundKey(map)
@@ -1758,8 +1825,11 @@ class AutomationEngine(
                 BetLifecycleState.BET_CONFIRMED,
                 BetLifecycleState.WAITING_FOR_RESULT
             )
+            val currentRoundUnsettledLock = pendingSettlementBets.any {
+                it.roundSignature == roundKey && !isBetAlreadyCashedOut(it, map)
+            }
             val hasActiveOrCurrentPending = activeBet != null ||
-                hasPendingBetForRound(roundKey) ||
+                currentRoundUnsettledLock ||
                 lockedRoundKey == roundKey ||
                 lastBetTapRoundKey == roundKey ||
                 map.cancelButton != null ||
@@ -1767,7 +1837,7 @@ class AutomationEngine(
                 isBetExecutionQueuedOrRunning ||
                 lifecycleLocked
             if (hasActiveOrCurrentPending) {
-                val msg = if (hasPendingBetForRound(roundKey) && activeBet == null) {
+                val msg = if (currentRoundUnsettledLock && activeBet == null) {
                     "Bet outcome unverified / pending settlement for current round"
                 } else {
                     "Bet already active for current round"
@@ -2172,12 +2242,40 @@ class AutomationEngine(
                     recoveryEval?.recoveryState == GameRecoveryState.GAME_MISSING &&
                     !isTransientLoading
                 val isExternalExit = !map.gameWindowFound &&
+                    recoveryEval?.recoveryState != GameRecoveryState.SESSION_ACTIVE &&
                     map.packageName.isNotBlank() &&
                     !isOwnApp &&
                     !isIgnoredPkg &&
                     !recoveryManager.isSameBettingPlatform(snapForExitCheck, map)
                 if ((isSamePlatformExit || isExternalExit) && !exitAlarmTriggeredForDeparture) {
                     exitAlarmTriggeredForDeparture = true
+                    val audits = driver?.getRecentTouchAudits().orEmpty()
+                    val recentAudit = audits.lastOrNull { audit ->
+                        audit.decision == TouchAuditDecision.DISPATCHED &&
+                            (nowMs - audit.timestampMs) in 0L..3000L &&
+                            audit.actionType != TouchActionType.BET_TAP &&
+                            audit.actionType != TouchActionType.CASHOUT_TAP &&
+                            audit.actionType != TouchActionType.FIELD_FOCUS_TAP &&
+                            audit.actionType != TouchActionType.AUTO_CASHOUT_CONTROL
+                    }
+                    val viewport = map.viewportBounds
+                    val normX = if (recentAudit != null && recentAudit.tapX != null && viewport != null && viewport.width > 0) {
+                        (recentAudit.tapX - viewport.left) / viewport.width.toFloat()
+                    } else -1f
+                    val normY = if (recentAudit != null && recentAudit.tapY != null && viewport != null && viewport.height > 0) {
+                        (recentAudit.tapY - viewport.top) / viewport.height.toFloat()
+                    } else -1f
+
+                    if (normX >= 0f && normY >= 0f && snapForExitCheck.suspectedExitNormX < 0f) {
+                        val updatedSnap = snapForExitCheck.copy(
+                            suspectedExitNormX = normX,
+                            suspectedExitNormY = normY,
+                            suspectedExitGameId = snapForExitCheck.gameId
+                        )
+                        activeSessionSnapshot = updatedSnap
+                        repository.saveGameSessionSnapshot(updatedSnap)
+                    }
+
                     val title = "Left game screen - ${snapForExitCheck.gameTitle}"
                     activeExitAlarmTitle = title
                     AlarmAudioController.startAlarm(
@@ -2313,7 +2411,7 @@ class AutomationEngine(
                     (!pending.isTapUncertain || pending.roundEpochId < roundEpochCounter) &&
                     map.phase != GamePhase.IN_FLIGHT &&
                     (!pending.awaitingDelayedCrashRead || pendingAgeMs >= 2_000L) &&
-                    pendingAgeMs >= 2_000L
+                    pendingAgeMs >= 0L
                 val hasDisprovedUncertainBalance = pending.isTapUncertain &&
                     pending.observedCrashMultiplier != null &&
                     pending.balanceBeforeBet != null &&
@@ -2425,6 +2523,39 @@ class AutomationEngine(
                 recordTimestampMs = System.currentTimeMillis(),
                 settleBet = idx == lastNewIdx
             )
+        }
+
+        // If the active bet was already cashed out (mid-flight or post-round without crash chip),
+        // settle verified win immediately or release the BET hand lock while keeping payout verification pending.
+        if (effectiveGameValid && map.gameWindowFound) {
+            val currentActiveAfterCrash = activeBet?.takeIf { betMatchesScreenGame(it, currentScreenGameId) }
+            if (currentActiveAfterCrash != null &&
+                isBetAlreadyCashedOut(currentActiveAfterCrash, map) &&
+                map.cashOutButton == null &&
+                map.cancelButton == null
+            ) {
+                val settledNow = settleWithoutCrashRead(
+                    bet = currentActiveAfterCrash,
+                    config = config,
+                    latestMap = map
+                )
+                if (currentActiveAfterCrash.roundEpochId > 0L) {
+                    lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, currentActiveAfterCrash.roundEpochId)
+                }
+                if (settledNow) {
+                    removePendingBet(currentActiveAfterCrash.roundSignature)
+                } else {
+                    upsertPendingBet(
+                        currentActiveAfterCrash.copy(
+                            createdAtMs = eventTimeMs,
+                            awaitingDelayedCrashRead = false,
+                            canClaimScreenBanner = true
+                        )
+                    )
+                }
+                releaseBetLock()
+                persistSnapshotAfterChange(config, map, eventTimeMs)
+            }
         }
 
         // Evaluate user-configured CustomPatternStrategy rules + time schedules against CrashRecords
@@ -2752,8 +2883,11 @@ class AutomationEngine(
         val betButtonReady = map.phase == GamePhase.BETTING_OPEN &&
             map.cancelButton == null &&
             (map.betButton?.isEnabled == true || (calibratedTarget != null && map.stakeField != null))
+        val currentRoundUnsettledLock = pendingSettlementBets.any {
+            it.roundSignature == currentRoundKey && !isBetAlreadyCashedOut(it, map)
+        }
         val handState = when {
-            activeBet != null || map.cancelButton != null || hasPendingBetForRound(currentRoundKey) || lockedRoundKey == currentRoundKey -> FloatingHandState.LOCKED
+            activeBet != null || map.cancelButton != null || currentRoundUnsettledLock || lockedRoundKey == currentRoundKey -> FloatingHandState.LOCKED
             betButtonReady && (decision.shouldBet || !_state.value.isRunning) -> FloatingHandState.READY
             else -> FloatingHandState.WAITING
         }
@@ -2911,6 +3045,11 @@ class AutomationEngine(
         val awaitingConfirmedDelayedCrash = delayedCrashPending != null
         if (!awaitingConfirmedDelayedCrash) {
             lastDelayedCrashRescanKey = null
+            val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+            if (delayedCrashRescanJob != null && delayedCrashRescanJob !== currentJob) {
+                delayedCrashRescanJob?.cancel()
+            }
+            delayedCrashRescanJob = null
         }
         // Auto-bet gated on running state, recovery readiness, distinct open round, no active/pending bet FOR THIS ROUND,
         // brief delayed-crash hold (<2s) for just-finished confirmed bets so losses double before the next bet, and pattern matched.
@@ -2933,6 +3072,12 @@ class AutomationEngine(
             decision.shouldBet
 
         if (canAutoBet && map.stakeField != null && (map.betButton != null || calibratedTarget != null)) {
+            lastTransientDomRescanKey = null
+            val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+            if (transientDomRescanJob != null && transientDomRescanJob !== currentJob) {
+                transientDomRescanJob?.cancel()
+            }
+            transientDomRescanJob = null
             val detectedAtMs = executionClockMs()
             isBetExecutionQueuedOrRunning = true
             transitionBetLifecycle(BetLifecycleState.SIGNAL_CONFIRMED)
@@ -2954,11 +3099,20 @@ class AutomationEngine(
             !isTestCoroutineScope()
         ) {
             val rescanKey = delayedCrashPending.roundSignature
-            if (lastDelayedCrashRescanKey != rescanKey) {
+            if (lastDelayedCrashRescanKey != rescanKey || delayedCrashRescanJob?.isActive != true) {
                 lastDelayedCrashRescanKey = rescanKey
-                scope.launch {
-                    kotlinx.coroutines.delay(450L)
-                    if (_state.value.isRunning && activeBet == null && !isBetActionPending && !isBetExecutionQueuedOrRunning) {
+                delayedCrashRescanJob?.cancel()
+                delayedCrashRescanJob = scope.launch {
+                    repeat(14) {
+                        kotlinx.coroutines.delay(130L)
+                        if (!_state.value.isRunning ||
+                            activeBet != null ||
+                            isBetActionPending ||
+                            isBetExecutionQueuedOrRunning ||
+                            lastDelayedCrashRescanKey != rescanKey
+                        ) {
+                            return@launch
+                        }
                         val delayedScan = scheduler?.runScan(
                             ScanReason.CONTEXT_CHANGE_S5,
                             calibratedTarget ?: map.betButton?.bounds,
@@ -2966,6 +3120,40 @@ class AutomationEngine(
                         )
                         if (delayedScan != null) {
                             processScreenMap(delayedScan, allowAutoBet = true)
+                        }
+                        if (lastDelayedCrashRescanKey != rescanKey) {
+                            return@launch
+                        }
+                    }
+                }
+            }
+            PostScanAction.None
+        } else if (canAutoBet &&
+            (map.stakeField == null || (map.betButton == null && calibratedTarget == null)) &&
+            !isTestCoroutineScope()
+        ) {
+            if (lastTransientDomRescanKey != roundKey || transientDomRescanJob?.isActive != true) {
+                lastTransientDomRescanKey = roundKey
+                transientDomRescanJob?.cancel()
+                transientDomRescanJob = scope.launch {
+                    repeat(2) {
+                        kotlinx.coroutines.delay(120L)
+                        if (!_state.value.isRunning ||
+                            activeBet != null ||
+                            isBetActionPending ||
+                            isBetExecutionQueuedOrRunning ||
+                            lastTransientDomRescanKey != roundKey
+                        ) {
+                            return@launch
+                        }
+                        val retryMap = scheduler?.runScan(
+                            reason = ScanReason.PRE_BET_S2,
+                            preferredBetPanelBounds = calibratedTarget ?: map.betButton?.bounds,
+                            preferredCashOutPanelBounds = activeCashOutScanBounds(),
+                            skipOcr = true
+                        )
+                        if (retryMap != null && retryMap.phase == GamePhase.BETTING_OPEN) {
+                            processScreenMap(retryMap, allowAutoBet = true)
                         }
                     }
                 }
@@ -3166,7 +3354,7 @@ class AutomationEngine(
         }
 
         val preferredPanelBounds = calibratedTarget ?: map.betButton?.bounds
-        val fastOnly = map.phase != GamePhase.BETTING_OPEN
+        val fastOnly = map.phase == GamePhase.IN_FLIGHT
         if (betPriorityRequests.get() > 0) return
         if (!sequenceMutex.tryLock()) return
         val preEditCoroutineJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
@@ -3191,6 +3379,15 @@ class AutomationEngine(
             val formattedStake = StakeCalculator.formatStake(desiredStake)
             lastPreEditKey = "$roundEpochCounter:${map.phase.name}:$formattedStake:${stakeField.primaryText()}"
             lastPreEditAtMs = nowMs
+            val shouldYieldNow = {
+                betPriorityRequests.get() > 0 ||
+                    preEditCoroutineJob?.isActive == false ||
+                    !_state.value.isRunning ||
+                    sessionIntentionallyStopped ||
+                    activeBet != null ||
+                    isBetExecutionQueuedOrRunning ||
+                    currentDriver.lastScreenContext?.gameWindowFound == false
+            }
             val syncResult = currentDriver.synchronizeStakeField(
                 sourceFunction = "AutomationEngine.maybePreEditStake",
                 fieldTarget = stakeField,
@@ -3200,16 +3397,17 @@ class AutomationEngine(
                 preferredBetPanelBounds = preferredPanelBounds,
                 fastOnly = fastOnly,
                 allowAlreadySyncedWithImeOpen = false,
-                shouldYield = {
-                    betPriorityRequests.get() > 0 ||
-                        preEditCoroutineJob?.isActive == false ||
-                        !_state.value.isRunning ||
-                        sessionIntentionallyStopped ||
-                        activeBet != null ||
-                        isBetExecutionQueuedOrRunning ||
-                        currentDriver.lastScreenContext?.gameWindowFound == false
-                }
+                shouldYield = shouldYieldNow
             )
+            if (syncResult.success && syncResult.usedTouchTap && currentDriver.hasImeWindow() && !shouldYieldNow()) {
+                val preImeBounds = if (!map.hasImeWindow) (map.betButton?.bounds ?: calibratedTarget) else null
+                currentDriver.closeKeyboardAndWaitLayoutSettleDetailed(
+                    settleIntervalMs = 20L,
+                    timeoutMs = 500L,
+                    preferredBetPanelBounds = preferredPanelBounds,
+                    preKeyboardBetBounds = preImeBounds
+                )
+            }
             if (syncResult.success && !syncResult.alreadySynced) {
                 repository.log(
                     LogCategory.DETECTION,
@@ -3429,6 +3627,17 @@ class AutomationEngine(
                                 consumedPatternSignatures.add(effectiveProgress.triggerSignature)
                                 repository.saveConsumedTriggerSignature(effectiveProgress.triggerSignature)
                             }
+                            val confirmBal = scheduler?.lastScreenMap?.balance
+                            val confirmAfterBal = if (confirmBal != null &&
+                                (balanceBefore == null || confirmBal <= balanceBefore - verifiedStake + 0.05)
+                            ) {
+                                confirmBal
+                            } else {
+                                null
+                            }
+                            val confirmDeducted = balanceBefore != null &&
+                                confirmBal != null &&
+                                kotlin.math.abs((balanceBefore - verifiedStake) - confirmBal) <= 0.05
                             activeBet = ActiveBetRecord(
                                 roundSignature = roundKey,
                                 stake = verifiedStake,
@@ -3436,6 +3645,9 @@ class AutomationEngine(
                                 strategyName = decision.triggeredRuleName,
                                 placedAtMs = placedAt,
                                 balanceBeforeBet = balanceBefore,
+                                balanceAfterConfirm = confirmAfterBal,
+                                latestObservedBalance = confirmBal ?: balanceBefore,
+                                balanceDeductedConfirmed = confirmDeducted,
                                 autoCashOutStateAtBet = result.verifiedAutoCashOutState,
                                 autoCashOutTargetAtBet = result.verifiedAutoCashOutTarget,
                                 strategyDbId = resolvedStrategyDbId,
@@ -3670,7 +3882,11 @@ class AutomationEngine(
         val updatedCashMult = if (allowOutcomeBanners) (map.cashedOutMultiplier ?: bet.observedCashOutMultiplier) else bet.observedCashOutMultiplier
         val updatedWinAmt = if (allowOutcomeBanners) (map.winBannerAmount ?: bet.observedWinAmount) else bet.observedWinAmount
         val updatedBal = if (allowBalance) (map.balance ?: bet.latestObservedBalance) else bet.latestObservedBalance
-        val updatedAfterConfirm = bet.balanceAfterConfirm ?: if (allowBalance && map.cancelButton != null && map.balance != null) map.balance else null
+        val canCaptureConfirmBal = allowBalance &&
+            (map.cancelButton != null || map.cashOutButton != null) &&
+            map.balance != null &&
+            (bet.balanceBeforeBet == null || map.balance <= bet.balanceBeforeBet - bet.stake + 0.05)
+        val updatedAfterConfirm = bet.balanceAfterConfirm ?: if (canCaptureConfirmBal) map.balance else null
         val deductedInBal = bet.balanceDeductedConfirmed || (
             allowBalance &&
                 bet.balanceBeforeBet != null &&
@@ -3990,7 +4206,7 @@ class AutomationEngine(
             latestMap.phase != GamePhase.IN_FLIGHT &&
             bet.roundEpochId < roundEpochCounter &&
             (!bet.awaitingDelayedCrashRead || elapsedSincePendingMs >= 2_000L) &&
-            elapsedSincePendingMs >= 2_000L
+            elapsedSincePendingMs >= 0L
         ) {
             return VerifiedSettlementOutcome(
                 won = false,
@@ -4155,10 +4371,10 @@ class AutomationEngine(
                     balanceDeductedConfirmed = deductedConfirmed
                 )
             )
+            if (bet.roundEpochId > 0L) {
+                lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
+            }
             if (isSettlingActiveBet) {
-                if (bet.roundEpochId > 0L) {
-                    lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
-                }
                 releaseBetLock()
             } else if (lockedRoundKey == roundSig) {
                 lockedRoundKey = null
@@ -4209,6 +4425,7 @@ class AutomationEngine(
         )
 
         if (bet != null) {
+            cancelActivePreEdit()
             val progression = applyOutcome(
                 bet = bet,
                 won = actualWon!!,
@@ -4409,6 +4626,7 @@ class AutomationEngine(
         val targetMult = bet.targetMultiplier.coerceAtLeast(1.01)
         if (outcome.isNoBet) {
             settledBetSignatures.add(bet.roundSignature)
+            removePendingBet(bet.roundSignature)
             if (bet.roundEpochId > 0L) {
                 lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
             }
@@ -4443,6 +4661,7 @@ class AutomationEngine(
             return false
         }
         settledBetSignatures.add(bet.roundSignature)
+        removePendingBet(bet.roundSignature)
         val profit = if (won) {
             if (outcome.profitDelta > 0.0) outcome.profitDelta else bet.stake * (targetMult - 1.0)
         } else {
