@@ -61,6 +61,12 @@ class GameSessionRecoveryManager {
             }
         }
 
+        fun isProviderHost(host: String?): Boolean {
+            if (host.isNullOrBlank()) return false
+            val h = host.lowercase(Locale.US)
+            return listOf("spribe", "smartsoft", "pragmatic", "evolution", "bgaming", "endorphina", "launch.", "cdn.", "assets.", "static.").any { h.contains(it) }
+        }
+
         private val KNOWN_BRANDS = listOf(
             "betpawa",
             "sportybet",
@@ -163,6 +169,30 @@ class GameSessionRecoveryManager {
         val exitedToLauncher = AccessibilityController.isLauncherPackage(map.packageName)
         val samePlatform = !exitedToLauncher && isSameBettingPlatform(saved, map)
         if (!samePlatform) {
+            val missingSince = if (saved.gameMissingSinceMs > 0L) saved.gameMissingSinceMs else eventTimeMs
+            val scans = saved.missingScanCount + 1
+            val missingElapsedMs = (eventTimeMs - missingSince).coerceAtLeast(0L)
+
+            // Do not classify a single uncertain scan as a confirmed exit:
+            if (saved.recoveryState == GameRecoveryState.SESSION_ACTIVE &&
+                (scans < 2 || missingElapsedMs < MAX_CONFIRM_MISSING_MS)
+            ) {
+                val pendingConfirmSnap = saved.copy(
+                    gameMissingSinceMs = missingSince,
+                    missingScanCount = scans,
+                    updatedAtMs = eventTimeMs
+                )
+                return RecoveryEvaluation(
+                    updatedSnapshot = pendingConfirmSnap,
+                    recoveryState = GameRecoveryState.SESSION_ACTIVE,
+                    statusMessage = null,
+                    blockAutoBet = true,
+                    pauseCrashTracking = true,
+                    suppressStaleBetClear = true,
+                    logMessage = null
+                )
+            }
+
             val leftMsg = "Left game screen - ${saved.gameTitle}"
             val updated = saved.copy(
                 recoveryState = GameRecoveryState.GAME_MISSING,
@@ -170,8 +200,8 @@ class GameSessionRecoveryManager {
                 recoveryAttemptCount = 0,
                 urlFailureCount = 0,
                 lastRecoveryAttemptMs = 0L,
-                gameMissingSinceMs = 0L,
-                missingScanCount = 0,
+                gameMissingSinceMs = missingSince,
+                missingScanCount = scans,
                 updatedAtMs = eventTimeMs
             )
             return RecoveryEvaluation(
@@ -316,6 +346,7 @@ class GameSessionRecoveryManager {
 
         if (currentHost != null) {
             if (savedHost != null && hostsMatch(savedHost, currentHost)) return true
+            if (isProviderHost(currentHost)) return true
             val currentBrand = extractBrand(currentHost, map.siteUrl)
             if (savedBrand != null && currentBrand != null) {
                 return savedBrand == currentBrand
@@ -324,6 +355,14 @@ class GameSessionRecoveryManager {
                 return true
             }
             // Different explicit website host (e.g. google.com, youtube.com, sportybet.com) -> left platform
+            val isExplicitExternalHost = EXTERNAL_PAGE_HINTS.any { currentHost.contains(it) } ||
+                (KNOWN_BRANDS.any { currentHost.contains(it) } && savedBrand != null && !currentHost.contains(savedBrand))
+            if (isExplicitExternalHost) {
+                return false
+            }
+            if (savedBrand == null || currentHost.contains(savedBrand)) {
+                return true
+            }
             return false
         }
 
@@ -348,9 +387,7 @@ class GameSessionRecoveryManager {
             return true
         }
 
-        return map.platformScreenType != PlatformScreenType.UNKNOWN ||
-            saved.siteName.isBlank() ||
-            map.siteUrl.equals(saved.siteName, ignoreCase = true)
+        return true
     }
 
     fun isWrongGameActive(saved: GameSessionSnapshot, map: ScreenMap): Boolean {

@@ -498,6 +498,9 @@ class AutoTouchDriver(
     var lastVerifiedStake: VerifiedStakeSnapshot? = null
         private set
 
+    @Volatile
+    var lastOperationOrder: List<String> = emptyList()
+
     fun invalidateVerifiedStakeCache() {
         lastVerifiedStake = null
     }
@@ -1152,12 +1155,13 @@ class AutoTouchDriver(
                     yieldedToPriority = true
                 )
             }
-            val currentVal = AccessibilityController.parseNumericValue(fieldTarget.primaryText())
+            val actualFieldText = fieldTarget.text.ifBlank { fieldTarget.contentDescription }
+            val currentVal = AccessibilityController.parseNumericValue(actualFieldText)
             val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
             if (valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
                 lastVerifiedStake = VerifiedStakeSnapshot(
                     value = currentVal!!,
-                    text = fieldTarget.primaryText(),
+                    text = actualFieldText,
                     verifiedAtMs = platform.currentTimeMs(),
                     fieldBounds = fieldTarget.bounds,
                     nodeId = fieldTarget.nodeId
@@ -1165,7 +1169,7 @@ class AutoTouchDriver(
                 return StakeSyncResult(
                     success = true,
                     alreadySynced = true,
-                    readBackText = fieldTarget.primaryText(),
+                    readBackText = actualFieldText,
                     readBackValue = currentVal,
                     usedTouchTap = false
                 )

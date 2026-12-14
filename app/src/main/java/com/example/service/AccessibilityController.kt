@@ -39,7 +39,11 @@ object AccessibilityController {
         "com.android.launcher3",
         "com.google.android.inputmethod.latin",
         "com.samsung.android.honeyboard",
-        "com.swiftkey.swiftkeyconfigurator"
+        "com.swiftkey.swiftkeyconfigurator",
+        "com.google.android.permissioncontroller",
+        "com.android.permissioncontroller",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller"
     )
 
     private val IGNORED_PACKAGE_SUBSTRINGS = listOf(
@@ -49,7 +53,9 @@ object AccessibilityController {
         "keyboard",
         "honeyboard",
         "systemui",
-        "launcher"
+        "launcher",
+        "permissioncontroller",
+        "packageinstaller"
     )
 
     private val BROWSER_PACKAGE_HINTS = listOf(
