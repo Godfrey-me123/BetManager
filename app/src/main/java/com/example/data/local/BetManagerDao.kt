@@ -32,6 +32,9 @@ interface BetManagerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConfig(config: StrategyConfig)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertConfigIfAbsent(config: StrategyConfig)
+
     @Query("SELECT * FROM strategy_rules ORDER BY priority ASC, id ASC")
     fun observeRules(): Flow<List<StrategyRule>>
 
@@ -176,6 +179,9 @@ interface BetManagerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAlarmProfiles(profiles: List<AlarmProfileEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAlarmProfilesIfAbsent(profiles: List<AlarmProfileEntity>)
+
     @Query("SELECT * FROM notification_settings WHERE id = 1")
     fun observeNotificationSettings(): Flow<NotificationSettings?>
 
@@ -184,6 +190,9 @@ interface BetManagerDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertNotificationSettings(settings: NotificationSettings)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNotificationSettingsIfAbsent(settings: NotificationSettings)
 
     @Query("SELECT * FROM notification_history ORDER BY timestampMs DESC, id DESC LIMIT 200")
     fun observeNotificationHistory(): Flow<List<NotificationHistoryRecord>>

@@ -189,7 +189,7 @@ class BetManagerRepository(
     suspend fun getAlarmProfiles(): List<AlarmProfileEntity> {
         val existing = dao.getAlarmProfiles()
         return if (existing.isEmpty()) {
-            AlarmProfileEntity.defaultProfiles().also { dao.upsertAlarmProfiles(it) }
+            AlarmProfileEntity.defaultProfiles().also { dao.insertAlarmProfilesIfAbsent(it) }
         } else {
             existing
         }

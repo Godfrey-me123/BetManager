@@ -131,16 +131,12 @@ abstract class BetManagerDatabase : RoomDatabase() {
         )
 
         suspend fun seedDefaultsIfNeeded(dao: BetManagerDao) {
-            if (dao.getConfig() == null) {
-                dao.upsertConfig(StrategyConfig())
-            }
+            dao.insertConfigIfAbsent(StrategyConfig())
             // Remove legacy default seeded rules so only user-configured strategies exist
             dao.deleteRulesByNames(LEGACY_SEEDED_RULE_NAMES)
-            if (dao.getNotificationSettings() == null) {
-                dao.upsertNotificationSettings(NotificationSettings())
-            }
+            dao.insertNotificationSettingsIfAbsent(NotificationSettings())
             if (dao.getAlarmProfiles().isEmpty()) {
-                dao.upsertAlarmProfiles(AlarmProfileEntity.defaultProfiles())
+                dao.insertAlarmProfilesIfAbsent(AlarmProfileEntity.defaultProfiles())
             }
         }
 

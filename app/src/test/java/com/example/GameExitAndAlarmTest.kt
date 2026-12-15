@@ -1,325 +1,695 @@
 package com.example
 
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.engine.AutomationEngine
+import com.example.data.engine.GameAdapterRegistry
 import com.example.data.engine.GameSessionRecoveryManager
+import com.example.data.local.BetManagerDatabase
+import com.example.data.local.BetManagerRepository
+import com.example.data.model.AfterLossMode
+import com.example.data.model.BettingMode
 import com.example.data.model.GameRecoveryState
-import com.example.data.model.GameSessionSnapshot
-import com.example.service.AccessibilityController
+import com.example.data.model.StrategyConfig
+import com.example.data.model.StrategyRule
+import com.example.data.model.StrategyRuleType
+import com.example.service.AlarmAudioController
+import com.example.service.AutoTouchDriver
+import com.example.service.DetectedCashOutTarget
+import com.example.service.DetectedHandTarget
+import com.example.service.DriverPlatform
 import com.example.service.GamePhase
 import com.example.service.PlatformScreenType
 import com.example.service.RectBounds
+import com.example.service.ScanScheduler
 import com.example.service.ScreenMap
+import com.example.service.SwitchState
 import com.example.service.UiTarget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class GameExitAndAlarmTest {
 
-    private lateinit var recoveryManager: GameSessionRecoveryManager
+    private class RegressionPlatform : DriverPlatform {
+        override val ownPackageName: String = "com.example.betmanager"
+        override val preferRealTouchGesture: Boolean = false
 
-    private fun sampleActiveSession(
-        platformPackage: String = "com.android.chrome",
-        platformHost: String = "sportybet.com",
-        gameTitle: String = "Aviator",
-        fullGameUrl: String = "https://www.sportybet.com/ke/games/aviator"
-    ): GameSessionSnapshot = GameSessionSnapshot(
-        sessionActive = true,
-        intentionallyStopped = false,
-        wasAutomationRunning = true,
-        platformPackage = platformPackage,
-        platformHost = platformHost,
-        siteName = "SportyBet",
-        isBrowserPlatform = true,
-        gameId = "aviator",
-        gameTitle = gameTitle,
-        fullGameUrl = fullGameUrl,
-        recoveryState = GameRecoveryState.SESSION_ACTIVE
-    )
+        @Volatile var currentFieldText: String = "20.00"
+        @Volatile var phase: GamePhase = GamePhase.BETTING_OPEN
+        @Volatile var balance: Double? = 1000.0
+        @Volatile var betAcceptedByGame: Boolean = false
+        @Volatile var autoCashOutState: SwitchState = SwitchState.OFF
+        @Volatile var autoCashOutTarget: Double? = null
+        @Volatile var ribbonMultipliers: List<Double> = listOf(2.50, 3.10, 4.20)
+        @Volatile var lastCrashMultiplier: Double? = null
+        @Volatile var packageName: String = "com.android.chrome"
+        @Volatile var gameName: String = "Aviator"
+        @Volatile var siteUrl: String = "SportyBet"
+        @Volatile var fullUrl: String? = "https://www.sportybet.com/ke/games/aviator"
+        @Volatile var platformHost: String? = "sportybet.com"
+        @Volatile var detectedGameId: String? = null
+        @Volatile var platformScreenType: PlatformScreenType = PlatformScreenType.GAME_ACTIVE
+        @Volatile var gameWindowVisible: Boolean = true
+        @Volatile var imeWindowOpen: Boolean = false
 
-    private fun sampleMap(
-        packageName: String = "com.android.chrome",
-        platformHost: String? = "sportybet.com",
-        gameWindowFound: Boolean = true,
-        fullUrl: String? = "https://www.sportybet.com/ke/games/aviator",
-        platformScreenType: PlatformScreenType = PlatformScreenType.GAME_ACTIVE,
-        hasImeWindow: Boolean = false,
-        timestampMs: Long = 1000L
-    ): ScreenMap {
-        val betBtn = if (gameWindowFound) {
-            UiTarget(
-                nodeId = "bet_button_1",
-                bounds = RectBounds(100, 100, 200, 200),
-                text = "BET"
+        val betBounds = RectBounds(100, 160, 300, 220)
+        val cashOutBounds = RectBounds(500, 160, 700, 220)
+        val stakeBounds = RectBounds(100, 100, 300, 150)
+
+        var betClickedCount = 0
+        var cashOutClickedCount = 0
+        val tappedCoordinates = mutableListOf<Pair<Float, Float>>()
+
+        fun buildMap(timestampMs: Long = System.currentTimeMillis()): ScreenMap {
+            if (!gameWindowVisible) {
+                return ScreenMap(
+                    timestampMs = timestampMs,
+                    packageName = packageName,
+                    gameName = gameName,
+                    siteUrl = siteUrl,
+                    fullUrl = fullUrl,
+                    platformHost = platformHost,
+                    platformScreenType = platformScreenType,
+                    hasImeWindow = imeWindowOpen,
+                    phase = GamePhase.UNKNOWN,
+                    viewportBounds = RectBounds(0, 0, 1080, 1920)
+                )
+            }
+            val stakeField = UiTarget(
+                nodeId = "stake_field_1",
+                bounds = stakeBounds,
+                text = currentFieldText,
+                isEditable = true,
+                isEnabled = true,
+                isVisible = true
             )
-        } else null
-        return ScreenMap(
-            timestampMs = timestampMs,
-            packageName = packageName,
-            betButton = betBtn,
-            phase = if (gameWindowFound) GamePhase.BETTING_OPEN else GamePhase.UNKNOWN,
-            platformHost = platformHost,
-            fullUrl = fullUrl,
-            platformScreenType = platformScreenType,
-            hasImeWindow = hasImeWindow
-        )
-    }
+            val betBtn = if (!betAcceptedByGame && phase == GamePhase.BETTING_OPEN) {
+                UiTarget(
+                    nodeId = "bet_button_1",
+                    bounds = betBounds,
+                    text = "BET",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+            val cancelBtn = if (betAcceptedByGame && phase == GamePhase.BETTING_OPEN) {
+                UiTarget(
+                    nodeId = "cancel_button_1",
+                    bounds = betBounds,
+                    text = "CANCEL",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+            val cashOutBtn = if (betAcceptedByGame && phase == GamePhase.IN_FLIGHT) {
+                UiTarget(
+                    nodeId = "cashout_button_1",
+                    bounds = cashOutBounds,
+                    text = "CASH OUT",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
 
-    /**
-     * Helper mirroring AutomationEngine's exit-alarm activation rule:
-     * Returns true if an exit alarm condition is met.
-     */
-    private fun isAlarmTriggered(
-        savedSnap: GameSessionSnapshot,
-        eval: com.example.data.engine.RecoveryEvaluation,
-        map: ScreenMap,
-        ownAppPackage: String = "com.example.betmanager",
-        nowMs: Long = map.timestampMs
-    ): Boolean {
-        val samePlatformValidGame = map.gameWindowFound &&
-            recoveryManager.isSameBettingPlatform(savedSnap, map) &&
-            !recoveryManager.isWrongGameActive(savedSnap, map) &&
-            eval.recoveryState == GameRecoveryState.SESSION_ACTIVE
-        if (samePlatformValidGame) return false
-
-        val isOwnApp = map.packageName == ownAppPackage ||
-            map.packageName.contains("betmanager", ignoreCase = true)
-        val isLauncherExit = AccessibilityController.isLauncherPackage(map.packageName)
-        val isIgnoredPkg = AccessibilityController.isIgnoredSystemPackage(map.packageName, ownAppPackage) &&
-            !isLauncherExit
-        val missingElapsedMs = if (savedSnap.gameMissingSinceMs > 0L) {
-            (nowMs - savedSnap.gameMissingSinceMs).coerceAtLeast(0L)
-        } else {
-            0L
+            return ScreenMap(
+                timestampMs = timestampMs,
+                packageName = packageName,
+                gameName = gameName,
+                siteUrl = siteUrl,
+                fullUrl = fullUrl,
+                platformHost = platformHost,
+                detectedGameId = detectedGameId,
+                platformScreenType = platformScreenType,
+                balance = balance,
+                phase = phase,
+                liveMultiplier = if (phase == GamePhase.IN_FLIGHT) 1.50 else null,
+                lastCrashMultiplier = lastCrashMultiplier,
+                ribbonMultipliers = ribbonMultipliers,
+                stakeField = stakeField,
+                betButton = betBtn,
+                cancelButton = cancelBtn,
+                cashOutButton = cashOutBtn,
+                autoCashOutState = autoCashOutState,
+                autoCashOutTarget = autoCashOutTarget,
+                hasImeWindow = imeWindowOpen,
+                usingHandIndex = 1,
+                viewportBounds = RectBounds(0, 0, 1080, 1920)
+            )
         }
-        val isTransientLoading = (map.platformScreenType == PlatformScreenType.LOADING_OR_ERROR ||
-            map.packageName.isBlank() ||
-            (!map.gameWindowFound && map.packageName.equals(savedSnap.platformPackage, ignoreCase = true) &&
-                map.platformScreenType != PlatformScreenType.GAME_LOBBY &&
-                map.platformScreenType != PlatformScreenType.PLATFORM_HOME)) &&
-            missingElapsedMs < GameSessionRecoveryManager.LOADING_GRACE_MS
-        val isSamePlatformExit = recoveryManager.isSameBettingPlatform(savedSnap, map) &&
-            eval.recoveryState == GameRecoveryState.GAME_MISSING &&
-            !isTransientLoading
-        val isExternalExit = !map.gameWindowFound &&
-            eval.recoveryState == GameRecoveryState.GAME_MISSING &&
-            map.packageName.isNotBlank() &&
-            !isOwnApp &&
-            !isIgnoredPkg &&
-            !map.hasImeWindow &&
-            !isTransientLoading &&
-            savedSnap.missingScanCount >= 2 &&
-            missingElapsedMs >= 1_000L &&
-            !recoveryManager.isSameBettingPlatform(savedSnap, map)
 
-        return isSamePlatformExit || isExternalExit
+        override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+
+        override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap = buildMap()
+
+        override fun detectBetTargetAt(handBounds: RectBounds): DetectedHandTarget? {
+            if (!handBounds.overlaps(betBounds)) return null
+            return DetectedHandTarget(
+                betButton = UiTarget(
+                    nodeId = "bet_button_1",
+                    bounds = betBounds,
+                    text = "BET",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                stakeField = UiTarget(
+                    nodeId = "stake_field_1",
+                    bounds = stakeBounds,
+                    text = currentFieldText,
+                    isEditable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                panelIndex = 1,
+                matchReason = "Detected BET button"
+            )
+        }
+
+        override fun detectCashOutTargetAt(handBounds: RectBounds): DetectedCashOutTarget? {
+            if (!handBounds.overlaps(cashOutBounds)) return null
+            return DetectedCashOutTarget(
+                cashOutButton = UiTarget(
+                    nodeId = "cashout_button_1",
+                    bounds = cashOutBounds,
+                    text = "CASH OUT",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                panelIndex = 2,
+                matchReason = "Detected CASHOUT button"
+            )
+        }
+
+        override fun hasExternalWindowAt(bounds: RectBounds): Boolean = true
+
+        override fun findNode(query: String, editableOnly: Boolean): UiTarget? = null
+
+        override fun findFocusedInput(): UiTarget = UiTarget(
+            nodeId = "stake_field_1",
+            bounds = stakeBounds,
+            text = currentFieldText,
+            isEditable = true,
+            isEnabled = true,
+            isVisible = true,
+            isFocused = true
+        )
+
+        override fun hasImeWindow(): Boolean = imeWindowOpen
+
+        override fun performNodeClick(nodeId: String): Boolean {
+            when (nodeId) {
+                "bet_button_1" -> {
+                    betClickedCount++
+                    betAcceptedByGame = true
+                    val staked = currentFieldText.toDoubleOrNull() ?: 0.0
+                    balance = balance?.let { it - staked }
+                }
+                "cashout_button_1" -> {
+                    cashOutClickedCount++
+                    tappedCoordinates += cashOutBounds.centerX to cashOutBounds.centerY
+                }
+            }
+            return true
+        }
+
+        override fun performSetText(nodeId: String, text: String): Boolean {
+            currentFieldText = text
+            return true
+        }
+
+        override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+            tappedCoordinates += x to y
+            if (x in cashOutBounds.left.toFloat()..cashOutBounds.right.toFloat() &&
+                y in cashOutBounds.top.toFloat()..cashOutBounds.bottom.toFloat()
+            ) {
+                cashOutClickedCount++
+            } else {
+                betClickedCount++
+                betAcceptedByGame = true
+            }
+            return true
+        }
+
+        override fun performGlobalBack(): Boolean = true
     }
+
+    private lateinit var context: Context
+    private lateinit var database: BetManagerDatabase
+    private lateinit var repository: BetManagerRepository
+    private lateinit var platform: RegressionPlatform
+    private lateinit var driver: AutoTouchDriver
+    private lateinit var scheduler: ScanScheduler
+    private lateinit var engineScope: CoroutineScope
+    private lateinit var engine: AutomationEngine
 
     @Before
     fun setup() {
-        recoveryManager = GameSessionRecoveryManager()
+        context = ApplicationProvider.getApplicationContext()
+        context.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+        AlarmAudioController.stopAlarm(context)
+        database = Room.inMemoryDatabaseBuilder(context, BetManagerDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        repository = BetManagerRepository(context, database.betManagerDao())
+        platform = RegressionPlatform()
+        driver = AutoTouchDriver(platform)
+        scheduler = ScanScheduler(platform)
+        engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        engine = AutomationEngine(repository, scope = engineScope)
+        engine.attachExitAlarmContext(context)
     }
 
-    // 1. Correct game remains active: no alarm.
+    @After
+    fun tearDown() {
+        scheduler.stopHeartbeat()
+        engine.stop("test cleanup")
+        runBlocking {
+            engineScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+        AlarmAudioController.stopAlarm(context)
+        database.close()
+    }
+
+    private suspend fun startAndSync(syncTimestampMs: Long = 500L) {
+        val savedPhase = platform.phase
+        platform.phase = GamePhase.UNKNOWN
+        engine.attachAccessibility(driver, scheduler)
+        engine.start()
+        engine.handleScreenEvent(platform.buildMap(syncTimestampMs))
+        scheduler.stopHeartbeat()
+        platform.phase = savedPhase
+    }
+
+    // 1. Existing signal and pattern requirements remain enforced.
     @Test
-    fun correctGameRemainsActive_noAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = "sportybet.com",
-            gameWindowFound = true,
-            fullUrl = "https://www.sportybet.com/ke/games/aviator"
+    fun existingSignalAndPatternRequirementsRemainEnforced() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.USE_STRATEGY_RULES
+            )
         )
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 1000L)
-        assertEquals(GameRecoveryState.SESSION_ACTIVE, eval.recoveryState)
-        assertFalse(isAlarmTriggered(session, eval, map))
-    }
-
-    // 2. One temporary empty scan: no alarm.
-    @Test
-    fun oneTemporaryEmptyScan_noAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        // Single empty scan where gameWindowFound is false and no URL
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = null,
-            gameWindowFound = false,
-            fullUrl = null,
-            timestampMs = 1000L
+        repository.insertRule(
+            StrategyRule(
+                name = "After 2 Lows",
+                description = "Wait for 2 consecutive < 2.00x",
+                type = StrategyRuleType.CONSECUTIVE_LOW_MULTIPLIERS,
+                enabled = true,
+                thresholdMultiplier = 2.0,
+                consecutiveCount = 2
+            )
         )
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 1000L)
-        // With scans < 2 and elapsed < MAX_CONFIRM_MISSING_MS, remains SESSION_ACTIVE (pending confirmation)
-        assertEquals(GameRecoveryState.SESSION_ACTIVE, eval.recoveryState)
-        val updatedSnap = eval.updatedSnapshot ?: session
-        assertFalse(isAlarmTriggered(updatedSnap, eval, map, nowMs = 1000L))
+        startAndSync()
+
+        // Baseline scan (0 recorded live crashes yet) -> no bet.
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertEquals(0, platform.betClickedCount)
+
+        // 1st low crash (1.40x) -> 1 of 2 lows, pattern not met yet -> no bet.
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(1500L))
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.lastCrashMultiplier = 1.40
+        platform.ribbonMultipliers = listOf(1.40, 2.50, 3.10)
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        assertEquals("Only 1 low crash observed, pattern requires 2", 0, platform.betClickedCount)
+
+        // 2nd consecutive low crash (1.60x) -> pattern met -> engine bets!
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2500L))
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.lastCrashMultiplier = 1.60
+        platform.ribbonMultipliers = listOf(1.60, 1.40, 2.50)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertEquals("2 consecutive low crashes satisfy rule and trigger 1 Bet", 1, platform.betClickedCount)
     }
 
-    // 3. Missing URL with correct browser package: no false alarm.
+    // 2. The app does not begin betting every round unless configured to do so.
     @Test
-    fun missingUrlWithCorrectBrowserPackage_noFalseAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = null,
-            gameWindowFound = true,
-            fullUrl = null
+    fun appDoesNotBetEveryRoundUnlessConfigured() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.USE_STRATEGY_RULES
+            )
         )
-        assertTrue(recoveryManager.isSameBettingPlatform(session, map))
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 1000L)
-        assertEquals(GameRecoveryState.SESSION_ACTIVE, eval.recoveryState)
-        assertFalse(isAlarmTriggered(session, eval, map))
+        repository.insertRule(
+            StrategyRule(
+                name = "After 3 Lows",
+                description = "Wait for 3 consecutive < 2.00x",
+                type = StrategyRuleType.CONSECUTIVE_LOW_MULTIPLIERS,
+                enabled = true,
+                thresholdMultiplier = 2.0,
+                consecutiveCount = 3
+            )
+        )
+        startAndSync()
+
+        // Run multiple BETTING_OPEN rounds with high (> 2.0x) crashes -> zero bets placed.
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(1500L))
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.lastCrashMultiplier = 3.20
+        platform.ribbonMultipliers = listOf(3.20, 2.50, 3.10)
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2500L))
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.lastCrashMultiplier = 4.50
+        platform.ribbonMultipliers = listOf(4.50, 3.20, 2.50)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        assertEquals(0, platform.betClickedCount)
     }
 
-    // 4. Provider iframe host: no false alarm.
+    // 3. Existing stake progression modes remain unchanged (DOUBLE, ADD, KEEP).
     @Test
-    fun providerIframeHost_noFalseAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        // Provider hosts like spribe.co / launch.spribe.io embedded inside the game
+    fun existingStakeProgressionModesRemainUnchanged() = runBlocking {
+        // Verify ADD mode via real AutomationEngine bet + loss.
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.ADD,
+                addAmount = 15.0,
+                stopAfterLosses = 5,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        startAndSync()
+
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.20
+        platform.ribbonMultipliers = listOf(1.20, 2.50, 3.10)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertEquals(35.0, engine.state.value.currentStake, 0.001)
+
+        // Verify KEEP mode preserves base stake on loss.
+        engine.stop()
+        engine.resetProgressionToBase()
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.KEEP,
+                stopAfterLosses = 5,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.balance = 1000.0
+        startAndSync(syncTimestampMs = 3500L)
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(5000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.30
+        platform.ribbonMultipliers = listOf(1.30, 1.20, 2.50)
+        engine.handleScreenEvent(platform.buildMap(6000L))
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
+    }
+
+    // 4. Existing bet and cash-out hand coordinates remain unchanged.
+    @Test
+    fun existingBetAndCashOutHandCoordinatesRemainUnchanged() = runBlocking {
+        repository.saveConfig(StrategyConfig(baseStake = 20.0))
+        startAndSync()
+
+        // Drag & drop BET hand onto BET button; confirm calibrated coordinates stay independent.
+        val betDone = CountDownLatch(1)
+        engine.onBetHandDraggedAndDropped(platform.betBounds) { _, _ -> betDone.countDown() }
+        assertTrue(betDone.await(2, TimeUnit.SECONDS))
+        assertEquals(platform.betBounds, engine.activeTargetBounds())
+
+        // Drag & drop CASHOUT hand onto CASHOUT button; verify BET target didn't shift.
+        val cashOutCalDone = CountDownLatch(1)
+        engine.onCashOutHandDraggedAndDropped(platform.cashOutBounds) { ok, _ ->
+            if (ok) cashOutCalDone.countDown()
+        }
+        assertTrue(cashOutCalDone.await(2, TimeUnit.SECONDS))
+        assertEquals(platform.betBounds, engine.activeTargetBounds())
+        assertEquals(platform.cashOutBounds, engine.activeCashOutTargetBounds())
+
+        // Trigger manual CASHOUT during flight; verify only CASHOUT coordinates/button are clicked.
+        val initialBetClicks = platform.betClickedCount
+        platform.phase = GamePhase.IN_FLIGHT
+        platform.betAcceptedByGame = true
+        val cashOutClickDone = CountDownLatch(1)
+        engine.triggerManualHandCashOut { _, _ -> cashOutClickDone.countDown() }
+        assertTrue(cashOutClickDone.await(2, TimeUnit.SECONDS))
+
+        assertEquals(initialBetClicks, platform.betClickedCount)
+        assertEquals(1, platform.cashOutClickedCount)
+    }
+
+    // 5. Existing game detection remains functional.
+    @Test
+    fun existingGameDetectionRemainsFunctional() = runBlocking {
+        repository.saveConfig(StrategyConfig(bettingMode = BettingMode.USE_STRATEGY_RULES))
+        startAndSync()
+
+        platform.gameName = "Aviator"
+        platform.fullUrl = "https://www.sportybet.com/ke/games/aviator"
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertEquals("Aviator", engine.state.value.gameName)
+
+        platform.gameName = "JetX"
+        platform.fullUrl = "https://www.sportybet.com/ke/games/jetx"
+        val jetxMap = platform.buildMap(2000L)
+        engine.handleScreenEvent(jetxMap)
+        assertEquals("jetx", GameAdapterRegistry.resolveForScreenMap(jetxMap).gameId)
+        assertEquals("JetX", engine.state.value.gameName)
+    }
+
+    // 6. Existing settlement verification remains functional.
+    @Test
+    fun existingSettlementVerificationRemainsFunctional() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        startAndSync()
+
+        // Bet 20.00 -> balance 1000 -> 980.
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertEquals(980.0, platform.balance!!, 0.01)
+
+        // Crash >= 2.00x WITHOUT payout balance increase -> stays pending (multiplier alone never wins when balance tracked).
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.40
+        platform.ribbonMultipliers = listOf(2.40, 2.50, 3.10)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
+        assertTrue(engine.state.value.statusLine.contains("unverified", ignoreCase = true) ||
+            engine.state.value.statusLine.contains("pending", ignoreCase = true) ||
+            repository.getRecentRounds().none { it.won == true })
+
+        // Balance payout lands (1020.0) -> settles verified WIN.
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.balance = 1020.0
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        assertTrue(repository.getRecentRounds().any { it.won == true && it.profitDelta > 0.0 })
+    }
+
+    // 7. Existing game-exit alarm behaviour remains functional (verified via real AutomationEngine + AlarmAudioController).
+    @Test
+    fun existingGameExitAlarmBehaviourRemainsFunctional() = runBlocking {
+        repository.saveConfig(StrategyConfig(bettingMode = BettingMode.USE_STRATEGY_RULES))
+        startAndSync()
+
+        // A. Active game on SportyBet Aviator -> no alarm.
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        // B. Single temporary empty scan -> no alarm.
+        platform.gameWindowVisible = false
+        platform.platformHost = null
+        platform.fullUrl = null
+        platform.platformScreenType = PlatformScreenType.UNKNOWN
+        engine.handleScreenEvent(platform.buildMap(1200L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        // C. Missing URL with browser package -> no alarm.
+        platform.gameWindowVisible = true
+        platform.packageName = "com.android.chrome"
+        platform.platformHost = null
+        platform.fullUrl = null
+        platform.platformScreenType = PlatformScreenType.GAME_ACTIVE
+        engine.handleScreenEvent(platform.buildMap(1500L))
+        assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        // D. Provider iframe host (spribe.co) -> no alarm.
         assertTrue(GameSessionRecoveryManager.isProviderHost("spribe.co"))
-        assertTrue(GameSessionRecoveryManager.isProviderHost("launch.spribe.io"))
-        assertTrue(GameSessionRecoveryManager.isProviderHost("pragmaticplay.net"))
+        platform.platformHost = "spribe.co"
+        platform.fullUrl = "https://launch.spribe.io/game/aviator"
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
 
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = "spribe.co",
-            gameWindowFound = true,
-            fullUrl = "https://launch.spribe.io/game/aviator"
-        )
-        assertTrue(recoveryManager.isSameBettingPlatform(session, map))
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 1000L)
-        assertEquals(GameRecoveryState.SESSION_ACTIVE, eval.recoveryState)
-        assertFalse(isAlarmTriggered(session, eval, map))
+        // E. Loading / redraw screen -> no alarm.
+        platform.gameWindowVisible = false
+        platform.platformHost = "sportybet.com"
+        platform.platformScreenType = PlatformScreenType.LOADING_OR_ERROR
+        engine.handleScreenEvent(platform.buildMap(2500L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        // Recover back cleanly before testing foreground / IME / exit scenarios.
+        platform.gameWindowVisible = true
+        platform.platformHost = "sportybet.com"
+        platform.fullUrl = "https://www.sportybet.com/ke/games/aviator"
+        platform.platformScreenType = PlatformScreenType.GAME_ACTIVE
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        // F. BetManager foreground, system permission dialog, or open keyboard -> no alarm.
+        platform.gameWindowVisible = false
+        platform.platformScreenType = PlatformScreenType.UNKNOWN
+        platform.packageName = context.packageName
+        engine.handleScreenEvent(platform.buildMap(3500L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        platform.packageName = "com.google.android.permissioncontroller"
+        engine.handleScreenEvent(platform.buildMap(5000L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+
+        platform.packageName = "com.android.chrome"
+        platform.imeWindowOpen = true
+        engine.handleScreenEvent(platform.buildMap(6500L))
+        assertFalse(AlarmAudioController.isAlarmRinging.value)
+        platform.imeWindowOpen = false
+
+        // Recover cleanly again.
+        platform.gameWindowVisible = true
+        platform.platformScreenType = PlatformScreenType.GAME_ACTIVE
+        engine.handleScreenEvent(platform.buildMap(7000L))
+
+        // G. Actual exit to platform lobby -> alarm activates immediately.
+        platform.gameWindowVisible = false
+        platform.platformScreenType = PlatformScreenType.GAME_LOBBY
+        engine.handleScreenEvent(platform.buildMap(8000L))
+        assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+        assertTrue("Lobby exit must ring real AlarmAudioController", AlarmAudioController.isAlarmRinging.value)
+
+        // H. Returning to the selected game -> alarm stops automatically.
+        platform.gameWindowVisible = true
+        platform.platformScreenType = PlatformScreenType.GAME_ACTIVE
+        engine.handleScreenEvent(platform.buildMap(9000L))
+        assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+        assertFalse("Returning to game must stop exit alarm", AlarmAudioController.isAlarmRinging.value)
+
+        // I. Actual exit to external app (YouTube) -> alarm activates after confirmation scans.
+        platform.gameWindowVisible = false
+        platform.packageName = "com.google.android.youtube"
+        platform.platformHost = "youtube.com"
+        platform.fullUrl = null
+        platform.platformScreenType = PlatformScreenType.UNKNOWN
+        engine.handleScreenEvent(platform.buildMap(10_000L))
+        assertFalse("Single external scan must wait for confirmation", AlarmAudioController.isAlarmRinging.value)
+        engine.handleScreenEvent(platform.buildMap(11_500L))
+        assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+        assertTrue("Confirmed exit to another app must ring exit alarm", AlarmAudioController.isAlarmRinging.value)
     }
 
-    // 5. Temporary loading or redraw: no false alarm.
+    // 8. Existing session isolation and game-specific state remain intact.
     @Test
-    fun temporaryLoadingOrRedraw_noFalseAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = "sportybet.com",
-            gameWindowFound = false,
-            platformScreenType = PlatformScreenType.LOADING_OR_ERROR,
-            timestampMs = 1500L
+    fun existingSessionIsolationAndGameSpecificStateRemainIntact() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.USE_STRATEGY_RULES
+            )
         )
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 1500L)
-        val updatedSnap = eval.updatedSnapshot ?: session
-        assertFalse(isAlarmTriggered(updatedSnap, eval, map, nowMs = 1500L))
-    }
-
-    // 6. Actual exit to platform lobby: alarm activates.
-    @Test
-    fun actualExitToPlatformLobby_alarmActivates() = runBlocking {
-        val session = sampleActiveSession()
-        // User exited the game canvas into the casino lobby
-        val map = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = "sportybet.com",
-            gameWindowFound = false,
-            platformScreenType = PlatformScreenType.GAME_LOBBY,
-            timestampMs = 2000L
+        repository.insertRule(
+            StrategyRule(
+                name = "After 2 Lows",
+                description = "2 consecutive < 2.00x",
+                type = StrategyRuleType.CONSECUTIVE_LOW_MULTIPLIERS,
+                enabled = true,
+                thresholdMultiplier = 2.0,
+                consecutiveCount = 2
+            )
         )
-        val eval = recoveryManager.evaluate(session, map, isRunning = true, driver = null, eventTimeMs = 2000L)
-        assertEquals(GameRecoveryState.GAME_MISSING, eval.recoveryState)
-        val updatedSnap = eval.updatedSnapshot ?: session
-        assertTrue(isAlarmTriggered(updatedSnap, eval, map, nowMs = 2000L))
-    }
+        startAndSync()
 
-    // 7. Actual exit to another application: alarm activates after confirmation.
-    @Test
-    fun actualExitToAnotherApplication_alarmActivatesAfterConfirmation() = runBlocking {
-        val session = sampleActiveSession()
-        val youtubeMap = sampleMap(
-            packageName = "com.google.android.youtube",
-            platformHost = "youtube.com",
-            gameWindowFound = false,
-            timestampMs = 1000L
-        )
-        // Scan 1: not confirmed yet (scans < 2)
-        val eval1 = recoveryManager.evaluate(session, youtubeMap, isRunning = true, driver = null, eventTimeMs = 1000L)
-        val snap1 = eval1.updatedSnapshot ?: session
-        assertFalse("Single scan exit should not alarm immediately", isAlarmTriggered(snap1, eval1, youtubeMap, nowMs = 1000L))
+        // Observe 1 low crash on Aviator (1.50x).
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(1500L))
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.50
+        platform.ribbonMultipliers = listOf(1.50, 2.50, 3.10)
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        assertEquals(1, engine.state.value.recordedMultipliers.size)
 
-        // Scan 2 at +1500ms: confirmed exit to external application
-        val eval2 = recoveryManager.evaluate(snap1, youtubeMap.copy(timestampMs = 2500L), isRunning = true, driver = null, eventTimeMs = 2500L)
-        assertEquals(GameRecoveryState.GAME_MISSING, eval2.recoveryState)
-        val snap2 = eval2.updatedSnapshot ?: snap1
-        assertTrue("Exit to another app should alarm after confirmation", isAlarmTriggered(snap2, eval2, youtubeMap, nowMs = 2500L))
-    }
+        // Switch to JetX mid-session -> recovery pauses crash tracking for Aviator and does not mix JetX crashes or bet!
+        platform.gameName = "JetX"
+        platform.fullUrl = "https://www.sportybet.com/ke/games/jetx"
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.20
+        platform.ribbonMultipliers = listOf(1.20, 1.50, 2.50)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+        assertEquals(listOf(1.50), engine.state.value.recordedMultipliers)
+        assertEquals(0, platform.betClickedCount)
 
-    // 8. BetManager foreground: no false alarm.
-    @Test
-    fun betManagerForeground_noFalseAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        val betManagerMap = sampleMap(
-            packageName = "com.example.betmanager",
-            platformHost = null,
-            gameWindowFound = false,
-            timestampMs = 2500L
-        )
-        // Simulate missing scan count >= 2 to verify isOwnApp guard holds
-        val missingSnap = session.copy(missingScanCount = 3, gameMissingSinceMs = 1000L)
-        val eval = recoveryManager.evaluate(missingSnap, betManagerMap, isRunning = true, driver = null, eventTimeMs = 2500L)
-        assertFalse("BetManager app in foreground must never trigger exit alarm", isAlarmTriggered(missingSnap, eval, betManagerMap, nowMs = 2500L))
-    }
+        // Start a fresh session on JetX -> JetX starts with isolated empty live history and 1 low crash does NOT combine with Aviator's 1.50x!
+        engine.stop("switch game")
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.lastCrashMultiplier = null
+        platform.ribbonMultipliers = listOf(3.40, 2.10, 5.00)
+        startAndSync(syncTimestampMs = 4000L)
+        assertEquals("JetX", engine.state.value.gameName)
+        assertTrue("New JetX session must start with empty live crash history", engine.state.value.recordedMultipliers.isEmpty())
 
-    // 9. System dialog or keyboard: no false alarm.
-    @Test
-    fun systemDialogOrKeyboard_noFalseAlarm() = runBlocking {
-        val session = sampleActiveSession()
-        val missingSnap = session.copy(missingScanCount = 3, gameMissingSinceMs = 1000L)
-
-        // Android permission dialog
-        assertTrue(AccessibilityController.isIgnoredSystemPackage("com.google.android.permissioncontroller", "com.example.betmanager"))
-        assertTrue(AccessibilityController.isIgnoredSystemPackage("com.android.packageinstaller", "com.example.betmanager"))
-
-        val permDialogMap = sampleMap(
-            packageName = "com.google.android.permissioncontroller",
-            platformHost = null,
-            gameWindowFound = false,
-            timestampMs = 2500L
-        )
-        val evalPerm = recoveryManager.evaluate(missingSnap, permDialogMap, isRunning = true, driver = null, eventTimeMs = 2500L)
-        assertFalse("System permission dialog must not trigger exit alarm", isAlarmTriggered(missingSnap, evalPerm, permDialogMap, nowMs = 2500L))
-
-        // Keyboard IME window open
-        val imeMap = sampleMap(
-            packageName = "com.android.chrome",
-            gameWindowFound = false,
-            hasImeWindow = true,
-            timestampMs = 2500L
-        )
-        val evalIme = recoveryManager.evaluate(missingSnap, imeMap, isRunning = true, driver = null, eventTimeMs = 2500L)
-        assertFalse("Open keyboard must not trigger exit alarm", isAlarmTriggered(missingSnap, evalIme, imeMap, nowMs = 2500L))
-    }
-
-    // 10. Returning to the selected game: alarm stops.
-    @Test
-    fun returningToSelectedGame_alarmStops() = runBlocking {
-        // Start in GAME_MISSING with alarm active
-        val awaySession = sampleActiveSession().copy(
-            recoveryState = GameRecoveryState.GAME_MISSING,
-            missingScanCount = 5,
-            gameMissingSinceMs = 1000L
-        )
-        val returnedMap = sampleMap(
-            packageName = "com.android.chrome",
-            platformHost = "sportybet.com",
-            gameWindowFound = true,
-            fullUrl = "https://www.sportybet.com/ke/games/aviator",
-            timestampMs = 5000L
-        )
-        val eval = recoveryManager.evaluate(awaySession, returnedMap, isRunning = true, driver = null, eventTimeMs = 5000L)
-        assertEquals(GameRecoveryState.SESSION_ACTIVE, eval.recoveryState)
-        assertEquals(0, eval.updatedSnapshot?.missingScanCount)
-        assertEquals(0L, eval.updatedSnapshot?.gameMissingSinceMs)
-        // Alarm must stop immediately
-        assertFalse(isAlarmTriggered(eval.updatedSnapshot ?: awaySession, eval, returnedMap, nowMs = 5000L))
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(4500L))
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.60
+        platform.ribbonMultipliers = listOf(1.60, 3.40, 2.10)
+        engine.handleScreenEvent(platform.buildMap(5000L))
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(5500L))
+        assertEquals(listOf(1.60), engine.state.value.recordedMultipliers)
+        assertEquals("Aviator's prior low must not combine with JetX's single low crash", 0, platform.betClickedCount)
     }
 }

@@ -53,7 +53,8 @@ data class PersistedBetSnapshot(
     val resetAfterWinAtBet: Boolean? = null,
     val continuousRecoveryEnabledAtBet: Boolean? = null,
     val timedAutoCashOutEnabledAtBet: Boolean? = null,
-    val gameId: String = ""
+    val gameId: String = "",
+    val progressionVersionAtBet: Long = 0L
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("roundSignature", roundSignature)
@@ -81,6 +82,7 @@ data class PersistedBetSnapshot(
         put("continuousRecoveryEnabledAtBet", continuousRecoveryEnabledAtBet ?: JSONObject.NULL)
         put("timedAutoCashOutEnabledAtBet", timedAutoCashOutEnabledAtBet ?: JSONObject.NULL)
         put("gameId", gameId)
+        put("progressionVersionAtBet", progressionVersionAtBet)
     }
 
     companion object {
@@ -117,7 +119,8 @@ data class PersistedBetSnapshot(
                 resetAfterWinAtBet = if (obj.isNull("resetAfterWinAtBet")) null else obj.optBoolean("resetAfterWinAtBet"),
                 continuousRecoveryEnabledAtBet = if (obj.isNull("continuousRecoveryEnabledAtBet")) null else obj.optBoolean("continuousRecoveryEnabledAtBet"),
                 timedAutoCashOutEnabledAtBet = if (obj.isNull("timedAutoCashOutEnabledAtBet")) null else obj.optBoolean("timedAutoCashOutEnabledAtBet"),
-                gameId = obj.optString("gameId", "")
+                gameId = obj.optString("gameId", ""),
+                progressionVersionAtBet = obj.optLong("progressionVersionAtBet", 0L)
             )
         }
     }

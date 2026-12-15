@@ -544,12 +544,9 @@ class GameSessionRecoveryManager {
         val cleanA = a.lowercase(Locale.US).removePrefix("www.")
         val cleanB = b.lowercase(Locale.US).removePrefix("www.")
         if (cleanA == cleanB) return true
-        val rootA = cleanA.split('.').takeLast(2).joinToString(".")
-        val rootB = cleanB.split('.').takeLast(2).joinToString(".")
-        if (rootA.isNotBlank() && rootA == rootB) return true
         val brandA = KNOWN_BRANDS.firstOrNull { cleanA.contains(it) }
         val brandB = KNOWN_BRANDS.firstOrNull { cleanB.contains(it) }
-        return brandA != null && brandA == brandB
+        return brandA != null && brandB != null && brandA == brandB
     }
 
     private fun extractBrand(host: String?, siteName: String?): String? {

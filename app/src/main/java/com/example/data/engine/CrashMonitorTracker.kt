@@ -16,7 +16,8 @@ data class CrashMonitorUpdate(
     val status: CrashMonitorStatus,
     val monitoredCrashCount: Int,
     val latestCrashMultiplier: Double?,
-    val summary: String
+    val summary: String,
+    val diagnosticEvent: String? = null
 )
 
 /**
@@ -93,10 +94,18 @@ class CrashMonitorTracker {
         // 1. Handle ribbon baseline capture & forward shift detection
         if (currentRibbon.isNotEmpty()) {
             if (baselineRibbon.isEmpty()) {
-                // First observation: capture baseline ONLY — 0 historical rows imported
                 baselineRibbon = currentRibbon
                 status = CrashMonitorStatus.BASELINE_CAPTURED
                 summary = "Baseline captured (${currentRibbon.size} shown, 0 imported)"
+                val diag = "Baseline captured: ribbon=[${currentRibbon.joinToString(",") { formatMult(it) }}], count=${currentRibbon.size}"
+                return CrashMonitorUpdate(
+                    newCrashMultipliers = emptyList(),
+                    status = status,
+                    monitoredCrashCount = monitoredCrashCount,
+                    latestCrashMultiplier = latestCrashMultiplier,
+                    summary = summary,
+                    diagnosticEvent = diag
+                )
             } else {
                 val shiftResult = alignRibbon(baselineRibbon, currentRibbon)
                 when (shiftResult) {
@@ -108,10 +117,20 @@ class CrashMonitorTracker {
                         summary = shiftResult.reason
                     }
                     is RibbonAlignment.DisjointJump -> {
-                        // Completely different screen / panel reset: re-anchor baseline with 0 imports
+                        val priorSummary = baselineRibbon.joinToString(",") { formatMult(it) }
+                        val newSummary = currentRibbon.joinToString(",") { formatMult(it) }
+                        val diag = "DisjointJump (re-anchored): prior=[$priorSummary] new=[$newSummary], reconciled=0, uncertain=${currentRibbon.size}, reason=Ribbon jump detected"
                         baselineRibbon = currentRibbon
                         status = CrashMonitorStatus.BASELINE_CAPTURED
                         summary = "Ribbon re-anchored (0 imported)"
+                        return CrashMonitorUpdate(
+                            newCrashMultipliers = emptyList(),
+                            status = status,
+                            monitoredCrashCount = monitoredCrashCount,
+                            latestCrashMultiplier = latestCrashMultiplier,
+                            summary = summary,
+                            diagnosticEvent = diag
+                        )
                     }
                     is RibbonAlignment.NewHead -> {
                         val chronologicalNew = currentRibbon.take(shiftResult.shift).reversed()

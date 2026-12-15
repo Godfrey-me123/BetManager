@@ -1,8 +1,33 @@
 package com.example.data.engine
 
+import com.example.data.local.AuthoritativeProgression
 import com.example.data.model.AfterLossMode
+import com.example.data.model.BettingMode
+import com.example.data.model.StrategyConfig
 import kotlin.math.pow
 import kotlin.math.roundToLong
+
+enum class RecoveryStageState {
+    NO_RECOVERY_REQUIRED,
+    RECOVERY_ACTIVE,
+    RECOVERY_STAKE_CALCULATED,
+    RECOVERY_STAKE_SYNCHRONIZED,
+    BET_PLACED_WITH_RECOVERY_STAKE,
+    OUTCOME_PENDING_VERIFICATION,
+    CONFIRMED_RECOVERY_LOSS,
+    CONFIRMED_RECOVERY_WIN,
+    RECOVERY_COMPLETED
+}
+
+data class AuthoritativeRecoveryState(
+    val stage: RecoveryStageState,
+    val isRecoveryActive: Boolean,
+    val targetStake: Double,
+    val consecutiveLosses: Int,
+    val recoveryDeficit: Double,
+    val version: Long,
+    val reason: String = ""
+)
 
 data class StakeProgressionResult(
     val nextStake: Double,
@@ -19,6 +44,57 @@ data class StakeProgressionResult(
  * - Stop after N losses in a row: resets to base stake and pauses.
  */
 object StakeCalculator {
+
+    /**
+     * Single authoritative recovery-state decision shared by both [AutomationEngine] and [BetSequence].
+     * Reads [AuthoritativeProgression] and [StrategyConfig] consistently so engine and bet execution
+     * can never disagree on whether recovery is active or what stake must be placed.
+     */
+    fun resolveAuthoritativeRecovery(
+        config: StrategyConfig,
+        progression: AuthoritativeProgression,
+        hasContinuousRecoveryOwner: Boolean = false
+    ): AuthoritativeRecoveryState {
+        val clampedBase = clampStake(config.baseStake, config.minStake, config.maxStake)
+        val losses = progression.consecutiveLosses.coerceAtLeast(0)
+        val deficit = progression.recoveryDeficit.coerceAtLeast(0.0)
+        val modeAllowsRecovery = config.afterLoss != AfterLossMode.KEEP
+        val continuousRecoveryActive = hasContinuousRecoveryOwner &&
+            config.continuousRecoveryPinkAbove10x &&
+            config.bettingMode == BettingMode.USE_STRATEGY_RULES &&
+            modeAllowsRecovery
+        val isRecoveryActive = modeAllowsRecovery && (
+            losses > 0 ||
+                deficit > 0.01 ||
+                continuousRecoveryActive
+            )
+        val keepElevatedAfterWin = !config.resetAfterWin &&
+            progression.currentStake.isFinite() &&
+            progression.currentStake > clampedBase + config.stakeTolerance
+        val rawStake = if (progression.currentStake.isFinite() && progression.currentStake > 0.0) {
+            progression.currentStake
+        } else {
+            clampedBase
+        }
+        val targetStake = if (rawStake.isFinite() && rawStake > 0.0) {
+            clampStake(rawStake, config.minStake, config.maxStake)
+        } else {
+            Double.NaN
+        }
+        return AuthoritativeRecoveryState(
+            stage = if (isRecoveryActive) RecoveryStageState.RECOVERY_ACTIVE else RecoveryStageState.NO_RECOVERY_REQUIRED,
+            isRecoveryActive = isRecoveryActive,
+            targetStake = targetStake,
+            consecutiveLosses = losses,
+            recoveryDeficit = roundCurrency(deficit),
+            version = progression.version,
+            reason = if (isRecoveryActive) {
+                "losses=$losses deficit=${formatStake(deficit)}"
+            } else {
+                "base stake"
+            }
+        )
+    }
 
     fun onWin(
         baseStake: Double,

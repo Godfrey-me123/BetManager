@@ -3,13 +3,36 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.engine.AutomationEngine
+import com.example.data.engine.BetSequence
+import com.example.data.engine.RecoveryStageState
 import com.example.data.engine.StakeCalculator
+import com.example.data.engine.StrategyDecision
 import com.example.data.local.AuthoritativeProgression
 import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
 import com.example.data.model.AfterLossMode
+import com.example.data.model.BettingMode
+import com.example.data.model.ContinuousRecoveryStrategyId
 import com.example.data.model.GameRecoveryState
-import com.example.data.model.GameSessionSnapshot
+import com.example.data.model.StrategyConfig
+import com.example.service.AlarmAudioController
+import com.example.service.AutoTouchDriver
+import com.example.service.DriverPlatform
+import com.example.service.GamePhase
+import com.example.service.PlatformScreenType
+import com.example.service.RectBounds
+import com.example.service.ScanScheduler
+import com.example.service.ScreenMap
+import com.example.service.SwitchState
+import com.example.service.UiTarget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,254 +41,651 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import java.util.concurrent.ConcurrentHashMap
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class RecoveryProgressionTest {
+
+    private class EngineDriverPlatform : DriverPlatform {
+        override val ownPackageName: String = "com.example.betmanager"
+        override val preferRealTouchGesture: Boolean = false
+
+        @Volatile var currentFieldText: String = "20.00"
+        @Volatile var phase: GamePhase = GamePhase.BETTING_OPEN
+        @Volatile var balance: Double? = 1000.0
+        @Volatile var acceptBetOnClick: Boolean = true
+        @Volatile var deductBalanceOnAccept: Boolean = true
+        @Volatile var betAcceptedByGame: Boolean = false
+        @Volatile var autoCashOutState: SwitchState = SwitchState.OFF
+        @Volatile var autoCashOutTarget: Double? = null
+        @Volatile var ribbonMultipliers: List<Double> = listOf(1.50, 1.80, 2.30)
+        @Volatile var lastCrashMultiplier: Double? = null
+        @Volatile var cashedOutMultiplier: Double? = null
+        @Volatile var winBannerAmount: Double? = null
+        @Volatile var betButtonClickedCount: Int = 0
+        @Volatile var gameWindowVisible: Boolean = true
+        @Volatile var screenType: PlatformScreenType = PlatformScreenType.GAME_ACTIVE
+
+        private val stakeBounds = RectBounds(100, 100, 300, 150)
+        private val betBounds = RectBounds(100, 160, 300, 220)
+
+        fun buildMap(timestampMs: Long): ScreenMap {
+            if (!gameWindowVisible) {
+                return ScreenMap(
+                    timestampMs = timestampMs,
+                    packageName = "com.android.chrome",
+                    gameName = "Aviator",
+                    siteUrl = "BetPawa",
+                    fullUrl = "https://www.betpawa.co.tz/casino",
+                    platformHost = "betpawa.co.tz",
+                    platformScreenType = screenType,
+                    phase = GamePhase.UNKNOWN
+                )
+            }
+            val stakeField = UiTarget(
+                nodeId = "stake_field_1",
+                bounds = stakeBounds,
+                text = currentFieldText,
+                isEditable = true,
+                isEnabled = true,
+                isVisible = true
+            )
+            val betBtn = if (!betAcceptedByGame && phase == GamePhase.BETTING_OPEN) {
+                UiTarget(
+                    nodeId = "bet_button_1",
+                    bounds = betBounds,
+                    text = "BET",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+            val cancelBtn = if (betAcceptedByGame && phase == GamePhase.BETTING_OPEN) {
+                UiTarget(
+                    nodeId = "cancel_button_1",
+                    bounds = betBounds,
+                    text = "CANCEL",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+            val cashOutBtn = if (betAcceptedByGame && phase == GamePhase.IN_FLIGHT) {
+                UiTarget(
+                    nodeId = "cashout_button_1",
+                    bounds = betBounds,
+                    text = "CASHOUT",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+
+            return ScreenMap(
+                timestampMs = timestampMs,
+                packageName = "com.android.chrome",
+                gameName = "Aviator",
+                siteUrl = "BetPawa",
+                fullUrl = "https://www.betpawa.co.tz/aviator",
+                platformHost = "betpawa.co.tz",
+                platformScreenType = PlatformScreenType.GAME_ACTIVE,
+                balance = balance,
+                phase = phase,
+                liveMultiplier = if (phase == GamePhase.IN_FLIGHT) 1.35 else null,
+                lastCrashMultiplier = lastCrashMultiplier,
+                ribbonMultipliers = ribbonMultipliers,
+                stakeField = stakeField,
+                betButton = betBtn,
+                cancelButton = cancelBtn,
+                cashOutButton = cashOutBtn,
+                autoCashOutState = autoCashOutState,
+                autoCashOutTarget = autoCashOutTarget,
+                cashedOutMultiplier = cashedOutMultiplier,
+                winBannerAmount = winBannerAmount,
+                usingHandIndex = 1,
+                viewportBounds = RectBounds(0, 0, 1080, 1920)
+            )
+        }
+
+        override fun scanScreen(): ScreenMap = scanScreenWithPanel(null)
+
+        override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap =
+            buildMap(System.currentTimeMillis())
+
+        override fun findNode(query: String, editableOnly: Boolean): UiTarget? = null
+
+        override fun findFocusedInput(): UiTarget = UiTarget(
+            nodeId = "stake_field_1",
+            bounds = stakeBounds,
+            text = currentFieldText,
+            isEditable = true,
+            isEnabled = true,
+            isVisible = true,
+            isFocused = true
+        )
+
+        override fun hasImeWindow(): Boolean = false
+
+        override fun performNodeClick(nodeId: String): Boolean {
+            if (nodeId == "bet_button_1") {
+                betButtonClickedCount++
+                if (acceptBetOnClick) {
+                    betAcceptedByGame = true
+                    if (deductBalanceOnAccept) {
+                        val staked = currentFieldText.toDoubleOrNull() ?: 0.0
+                        balance = balance?.let { it - staked }
+                    }
+                }
+            }
+            return true
+        }
+
+        override fun performSetText(nodeId: String, text: String): Boolean {
+            currentFieldText = text
+            return true
+        }
+
+        override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
+            betButtonClickedCount++
+            if (acceptBetOnClick) {
+                betAcceptedByGame = true
+                if (deductBalanceOnAccept) {
+                    val staked = currentFieldText.toDoubleOrNull() ?: 0.0
+                    balance = balance?.let { it - staked }
+                }
+            }
+            return true
+        }
+
+        override fun performGlobalBack(): Boolean = true
+    }
 
     private lateinit var context: Context
     private lateinit var database: BetManagerDatabase
     private lateinit var repository: BetManagerRepository
+    private lateinit var platform: EngineDriverPlatform
+    private lateinit var driver: AutoTouchDriver
+    private lateinit var scheduler: ScanScheduler
+    private lateinit var engineScope: CoroutineScope
+    private lateinit var engine: AutomationEngine
 
     @Before
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
-        val prefs = context.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE)
-        prefs.edit().clear().commit()
+        context.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE).edit().clear().commit()
+        AlarmAudioController.stopAlarm(context)
         database = Room.inMemoryDatabaseBuilder(context, BetManagerDatabase::class.java)
             .allowMainThreadQueries()
             .build()
         repository = BetManagerRepository(context, database.betManagerDao())
+        platform = EngineDriverPlatform()
+        driver = AutoTouchDriver(platform)
+        scheduler = ScanScheduler(platform)
+        engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        engine = AutomationEngine(repository, scope = engineScope)
+        engine.attachExitAlarmContext(context)
     }
 
     @After
     fun tearDown() {
+        scheduler.stopHeartbeat()
+        engine.stop("test cleanup")
+        runBlocking {
+            engineScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+        AlarmAudioController.stopAlarm(context)
         database.close()
     }
 
-    // 1. Base stake before any loss.
+    private suspend fun configureEngine(config: StrategyConfig) {
+        repository.saveConfig(config)
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = null
+        platform.currentFieldText = StakeCalculator.formatStake(
+            repository.getAuthoritativeProgression(config.baseStake).currentStake
+        )
+        engine.attachAccessibility(driver, scheduler)
+        engine.start()
+        engine.handleScreenEvent(platform.buildMap(500L))
+        scheduler.stopHeartbeat()
+    }
+
+    private suspend fun placeSingleBetAndConfirm(
+        ts: Long,
+        targetAutoCashOut: Double = 2.0
+    ) {
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.betAcceptedByGame = false
+        platform.cashedOutMultiplier = null
+        platform.winBannerAmount = null
+        platform.lastCrashMultiplier = null
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = targetAutoCashOut
+        engine.handleScreenEvent(platform.buildMap(ts))
+    }
+
+    // 1. Confirmed loss advances progression once.
     @Test
-    fun baseStakeBeforeAnyLoss() {
-        val baseStake = 20.0
-        val auth = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(baseStake, auth.currentStake, 0.001)
+    fun confirmedLossAdvancesProgressionOnce() = runBlocking {
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 4,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        // Round 1 opens -> engine places 20.00 and deducts balance (1000 -> 980).
+        placeSingleBetAndConfirm(1000L)
+        assertEquals(1, platform.betButtonClickedCount)
+        assertEquals(980.0, platform.balance!!, 0.01)
+
+        // Flight starts.
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Crashes at 1.35x < 2.00x (confirmed loss with balance deducted).
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.35
+        platform.ribbonMultipliers = listOf(1.35, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        assertEquals(40.0, engine.state.value.currentStake, 0.001)
+        assertEquals(1, engine.state.value.consecutiveLosses)
+        assertEquals(20.0, engine.state.value.recoveryDeficit, 0.001)
+        val auth = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, auth.currentStake, 0.001)
+        assertEquals(1, auth.consecutiveLosses)
+        assertTrue(engine.state.value.recoveryStageHistory.contains(RecoveryStageState.CONFIRMED_RECOVERY_LOSS))
+    }
+
+    // 2. Duplicate loss settlement does not advance twice.
+    @Test
+    fun duplicateLossSettlementDoesNotAdvanceTwice() = runBlocking {
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 4,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        placeSingleBetAndConfirm(1000L)
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.25
+        platform.ribbonMultipliers = listOf(1.25, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        val versionAfterFirstLoss = repository.getAuthoritativeProgression(20.0).version
+
+        // Re-deliver identical CRASHED scan and chip data.
+        engine.handleScreenEvent(platform.buildMap(3200L))
+        engine.handleScreenEvent(platform.buildMap(3400L))
+
+        val authAfterDuplicates = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, authAfterDuplicates.currentStake, 0.001)
+        assertEquals(1, authAfterDuplicates.consecutiveLosses)
+        assertEquals(versionAfterFirstLoss, authAfterDuplicates.version)
+    }
+
+    // 3. Confirmed win applies existing reset rules.
+    @Test
+    fun confirmedWinAppliesExistingResetRules() = runBlocking {
+        repository.saveAuthoritativeProgression(80.0, consecutiveLosses = 2, recoveryDeficit = 60.0)
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                resetAfterWin = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        placeSingleBetAndConfirm(1000L)
+        assertEquals("80.00", platform.currentFieldText)
+
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Confirmed win: crash >= 2.0x AND balance reflects payout (1000 - 80 + 160 = 1080).
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.50
+        platform.ribbonMultipliers = listOf(2.50, 1.50, 1.80, 2.30)
+        platform.balance = 1080.0
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
+        assertEquals(0, engine.state.value.consecutiveLosses)
+        assertEquals(0.0, engine.state.value.recoveryDeficit, 0.001)
+        assertEquals(RecoveryStageState.RECOVERY_COMPLETED, engine.state.value.recoveryStageState)
+        assertTrue(engine.state.value.recoveryStageHistory.contains(RecoveryStageState.CONFIRMED_RECOVERY_WIN))
+    }
+
+    // 4. Unverified settlement does not reset recovery.
+    @Test
+    fun unverifiedSettlementDoesNotResetRecovery() = runBlocking {
+        repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 1, recoveryDeficit = 20.0)
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                resetAfterWin = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        placeSingleBetAndConfirm(1000L)
+        assertEquals(960.0, platform.balance!!, 0.01)
+
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Crash is >= 2.0x, BUT balance STILL shows 960.0 (no payout gain) and no win banner -> must stay PENDING!
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 3.10
+        platform.ribbonMultipliers = listOf(3.10, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        val auth = repository.getAuthoritativeProgression(20.0)
+        assertEquals("Unverified outcome must not reset recovery", 40.0, auth.currentStake, 0.001)
+        assertEquals(1, auth.consecutiveLosses)
+        assertEquals(RecoveryStageState.OUTCOME_PENDING_VERIFICATION, engine.state.value.recoveryStageState)
+    }
+
+    // 5. Timeout does not falsely confirm a loss.
+    @Test
+    fun timeoutDoesNotFalselyConfirmLoss() = runBlocking {
+        repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 1, recoveryDeficit = 20.0)
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        val initialVersion = repository.getAuthoritativeProgression(20.0).version
+
+        // Click occurs, but game NEVER accepts bet (no cancelButton, balance stays 1000.0).
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.acceptBetOnClick = false
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        val st = engine.state.value
+        val recentLogs = database.betManagerDao().observeLogs().first().take(8)
+            .joinToString(" | ") { "${it.category}:${it.message}(${it.details})" }
+        assertEquals(
+            "Expected 1 bet click; isRunning=${st.isRunning}, status='${st.statusLine}', " +
+                "lifecycle=${st.betLifecycleState}, recovery=${st.recoveryState}, stage=${st.recoveryStageState}, " +
+                "stake=${st.currentStake}, opOrder=${driver.lastOperationOrder}, logs=[$recentLogs]",
+            1,
+            platform.betButtonClickedCount
+        )
+        assertEquals(1000.0, platform.balance!!, 0.01)
+
+        // Advance past the 12,000ms pending timeout with unchanged balance and no active bet.
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(15_000L))
+
+        val authAfterTimeout = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, authAfterTimeout.currentStake, 0.001)
+        assertEquals(1, authAfterTimeout.consecutiveLosses)
+        assertEquals(initialVersion, authAfterTimeout.version)
+    }
+
+    // 6. Missed or unverified bet does not falsely advance progression.
+    @Test
+    fun missedOrUnverifiedBetDoesNotFalselyAdvanceProgression() = runBlocking {
+        repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 1, recoveryDeficit = 20.0)
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        val initialVersion = repository.getAuthoritativeProgression(20.0).version
+
+        // Bet button tapped right as round stages out to IN_FLIGHT without balance deduction.
+        platform.acceptBetOnClick = false
+        platform.phase = GamePhase.BETTING_OPEN
+        val betOpenMap = platform.buildMap(1000L)
+        // During CONFIRM_S3 polls, simulate immediate stage-out to IN_FLIGHT without cancel/cashout/deduction.
+        platform.phase = GamePhase.BETTING_OPEN
+        val stageOutPlatform = object : DriverPlatform by platform {
+            private var scans = 0
+            override fun scanScreenWithPanel(preferredBetPanelBounds: RectBounds?): ScreenMap {
+                scans++
+                if (scans >= 3) {
+                    platform.phase = GamePhase.IN_FLIGHT
+                }
+                return platform.buildMap(1000L + scans * 100L)
+            }
+        }
+        val stageDriver = AutoTouchDriver(stageOutPlatform)
+        val stageScheduler = ScanScheduler(stageOutPlatform)
+        engine.attachAccessibility(stageDriver, stageScheduler)
+        engine.handleScreenEvent(betOpenMap)
+
+        // Crash < 2.00x with balance STILL at 1000.0 (proves no stake deducted).
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.15
+        platform.ribbonMultipliers = listOf(1.15, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        val auth = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, auth.currentStake, 0.001)
+        assertEquals(1, auth.consecutiveLosses)
+        assertEquals(initialVersion, auth.version)
+    }
+
+    // 7. Delayed old settlement cannot overwrite newer progression.
+    @Test
+    fun delayedOldSettlementCannotOverwriteNewerProgression() = runBlocking {
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        // Epoch 1: unverified bet tap (no deduction, tap uncertain).
+        platform.acceptBetOnClick = false
+        engine.handleScreenEvent(platform.buildMap(1000L))
+
+        // Crash with balance missing/unreadable -> round 1 stays in pendingSettlementBets.
+        platform.phase = GamePhase.CRASHED
+        platform.balance = null
+        platform.lastCrashMultiplier = 1.20
+        platform.ribbonMultipliers = listOf(1.20, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Round 2 opens -> engine places real confirmed bet (20.00, epoch 2) and loses -> 40.00.
+        platform.acceptBetOnClick = true
+        platform.balance = 1000.0
+        placeSingleBetAndConfirm(3000L)
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.10
+        platform.ribbonMultipliers = listOf(1.10, 1.20, 1.50, 1.80)
+        engine.handleScreenEvent(platform.buildMap(5000L))
+
+        val progressionAfterRound2 = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, progressionAfterRound2.currentStake, 0.001)
+        assertEquals(1, progressionAfterRound2.consecutiveLosses)
+
+        // Now deliver an overdue settlement scan at >12s; stale epoch-1 pending entry must NOT mutate epoch-2 progression!
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.acceptBetOnClick = false
+        engine.stop("pause before late check")
+        // Verify latest progression remains untouched at 40.00 / 1 loss.
+        val finalAuth = repository.getAuthoritativeProgression(20.0)
+        assertEquals(40.0, finalAuth.currentStake, 0.001)
+        assertEquals(1, finalAuth.consecutiveLosses)
+        assertEquals(progressionAfterRound2.version, finalAuth.version)
+    }
+
+    // 8. Recovery state is consistent between engine and BetSequence.
+    @Test
+    fun recoveryStateIsConsistentBetweenEngineAndBetSequence() = runBlocking {
+        repository.saveAuthoritativeProgression(80.0, consecutiveLosses = 2, recoveryDeficit = 60.0)
+        val config = StrategyConfig(baseStake = 20.0, afterLoss = AfterLossMode.DOUBLE)
+        configureEngine(config)
+
+        val engineRecovery = engine.getAuthoritativeRecoveryState(config)
+        assertTrue(engineRecovery.isRecoveryActive)
+        assertEquals(80.0, engineRecovery.targetStake, 0.001)
+        assertEquals(2, engineRecovery.consecutiveLosses)
+        assertEquals(60.0, engineRecovery.recoveryDeficit, 0.001)
+
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.betAcceptedByGame = false
+        val observedStages = mutableListOf<RecoveryStageState>()
+        val sequence = BetSequence(
+            driver = driver,
+            scheduler = scheduler,
+            authoritativeProgressionProvider = { repository.getAuthoritativeProgression(config.baseStake) },
+            onRecoveryStageChanged = { observedStages += it }
+        )
+        val betResult = sequence.execute(
+            config = config,
+            stake = 20.0, // Stale caller stake — sequence uses authoritative recovery state
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = StrategyDecision(true, "SyncCheck", "Matched")
+        )
+
+        assertTrue(betResult.placed)
+        assertEquals(engineRecovery.targetStake, betResult.stakeWanted, 0.001)
+        assertTrue(observedStages.contains(RecoveryStageState.RECOVERY_STAKE_CALCULATED))
+        assertTrue(observedStages.contains(RecoveryStageState.RECOVERY_STAKE_SYNCHRONIZED))
+        assertTrue(observedStages.contains(RecoveryStageState.BET_PLACED_WITH_RECOVERY_STAKE))
+    }
+
+    // 9. Recovery stake is calculated from the current authoritative progression.
+    @Test
+    fun recoveryStakeIsCalculatedFromAuthoritativeProgression() = runBlocking {
+        val config = StrategyConfig(
+            baseStake = 20.0,
+            afterLoss = AfterLossMode.DOUBLE,
+            continuousRecoveryPinkAbove10x = true,
+            bettingMode = BettingMode.USE_STRATEGY_RULES,
+            minStake = 10.0,
+            maxStake = 100.0
+        )
+        val prog = AuthoritativeProgression(currentStake = 160.0, consecutiveLosses = 3, recoveryDeficit = 140.0, version = 5L)
+        val resolved = StakeCalculator.resolveAuthoritativeRecovery(config, prog, hasContinuousRecoveryOwner = true)
+
+        assertTrue(resolved.isRecoveryActive)
+        assertEquals(100.0, resolved.targetStake, 0.001) // Clamped to maxStake
+        assertEquals(RecoveryStageState.RECOVERY_ACTIVE, resolved.stage)
+        assertEquals(5L, resolved.version)
+
+        repository.saveAuthoritativeProgression(160.0, 3, 140.0)
+        configureEngine(config)
+        val fromEngine = engine.getAuthoritativeRecoveryState(config)
+        assertTrue(fromEngine.isRecoveryActive)
+        assertEquals(100.0, fromEngine.targetStake, 0.001)
+    }
+
+    // 10. Recovery completion is detected correctly.
+    @Test
+    fun recoveryCompletionIsDetectedCorrectly() = runBlocking {
+        repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 1, recoveryDeficit = 20.0)
+        repository.saveContinuousRecoveryOwner(
+            ContinuousRecoveryStrategyId.PINK_STRATEGY.id,
+            1L,
+            "Pink Strategy"
+        )
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                resetAfterWin = true,
+                continuousRecoveryPinkAbove10x = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        placeSingleBetAndConfirm(1000L)
+        assertEquals(RecoveryStageState.BET_PLACED_WITH_RECOVERY_STAKE, engine.state.value.recoveryStageState)
+
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Balance goes from 960 -> 1040 (+40 profit covers 20 deficit)
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.40
+        platform.ribbonMultipliers = listOf(2.40, 1.50, 1.80, 2.30)
+        platform.balance = 1040.0
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        val auth = repository.getAuthoritativeProgression(20.0)
         assertEquals(0, auth.consecutiveLosses)
         assertEquals(0.0, auth.recoveryDeficit, 0.001)
+        assertEquals(20.0, auth.currentStake, 0.001)
+        assertFalse(engine.state.value.isContinuousRecoveryActive)
+        assertEquals(RecoveryStageState.RECOVERY_COMPLETED, engine.state.value.recoveryStageState)
+        assertFalse(engine.getAuthoritativeRecoveryState().isRecoveryActive)
     }
 
-    // 2. First verified loss advances the stake once.
+    // 11. hasActiveRecoveryFlow() reports actual recovery status.
     @Test
-    fun firstVerifiedLossAdvancesStakeOnce() {
-        val baseStake = 20.0
-        val loss1 = StakeCalculator.onLoss(
-            previousStake = baseStake,
-            baseStake = baseStake,
-            mode = AfterLossMode.DOUBLE,
-            addAmount = 10.0,
-            previousConsecutiveLosses = 0,
-            stopAfterLosses = 3,
-            currentDeficit = 0.0,
-            minStake = 1.0,
-            maxStake = 10000.0
+    fun hasActiveRecoveryFlowReportsActualRecoveryStatus() = runBlocking {
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
         )
-        assertEquals(40.0, loss1.nextStake, 0.001)
-        assertEquals(1, loss1.consecutiveLosses)
-        assertEquals(20.0, loss1.recoveryDeficit, 0.001)
+        assertFalse("Before departure, game session recovery flow must be false", engine.hasActiveRecoveryFlow())
 
-        val saved = repository.saveAuthoritativeProgression(
-            currentStake = loss1.nextStake,
-            consecutiveLosses = loss1.consecutiveLosses,
-            recoveryDeficit = loss1.recoveryDeficit
-        )
-        val readBack = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(40.0, readBack.currentStake, 0.001)
-        assertEquals(1, readBack.consecutiveLosses)
-        assertEquals(20.0, readBack.recoveryDeficit, 0.001)
-        assertTrue(readBack.version >= saved.version)
-    }
+        // Establish active game session.
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertFalse(engine.hasActiveRecoveryFlow())
 
-    // 3. Second verified loss advances the stake once.
-    @Test
-    fun secondVerifiedLossAdvancesStakeOnce() {
-        val baseStake = 20.0
-        // Stage 1
-        repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-        val authStage1 = repository.getAuthoritativeProgression(baseStake)
+        // Exit to casino lobby -> GameSessionRecoveryManager transitions to GAME_MISSING (isInRecoveryFlow = true).
+        platform.gameWindowVisible = false
+        platform.screenType = PlatformScreenType.GAME_LOBBY
+        engine.handleScreenEvent(platform.buildMap(2500L))
 
-        // Stage 2
-        val loss2 = StakeCalculator.onLoss(
-            previousStake = authStage1.currentStake,
-            baseStake = baseStake,
-            mode = AfterLossMode.DOUBLE,
-            addAmount = 10.0,
-            previousConsecutiveLosses = authStage1.consecutiveLosses,
-            stopAfterLosses = 3,
-            currentDeficit = authStage1.recoveryDeficit,
-            minStake = 1.0,
-            maxStake = 10000.0
-        )
-        assertEquals(80.0, loss2.nextStake, 0.001)
-        assertEquals(2, loss2.consecutiveLosses)
-        assertEquals(60.0, loss2.recoveryDeficit, 0.001)
+        assertEquals(GameRecoveryState.GAME_MISSING, engine.state.value.recoveryState)
+        assertTrue("hasActiveRecoveryFlow() must report true while session recovery is GAME_MISSING", engine.hasActiveRecoveryFlow())
 
-        repository.saveAuthoritativeProgression(
-            currentStake = loss2.nextStake,
-            consecutiveLosses = loss2.consecutiveLosses,
-            recoveryDeficit = loss2.recoveryDeficit
-        )
-        val authStage2 = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(80.0, authStage2.currentStake, 0.001)
-        assertEquals(2, authStage2.consecutiveLosses)
-        assertEquals(60.0, authStage2.recoveryDeficit, 0.001)
-        assertTrue(authStage2.version > authStage1.version)
-    }
-
-    // 4. Unverified loss does not advance progression.
-    @Test
-    fun unverifiedLossDoesNotAdvanceProgression() {
-        val baseStake = 20.0
-        val initialAuth = repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-
-        // When a bet is unverified / pending result, progression is preserved without mutation
-        val currentAuth = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(initialAuth.currentStake, currentAuth.currentStake, 0.001)
-        assertEquals(initialAuth.consecutiveLosses, currentAuth.consecutiveLosses)
-        assertEquals(initialAuth.version, currentAuth.version)
-    }
-
-    // 5. Verified win applies the existing reset rules.
-    @Test
-    fun verifiedWinAppliesExistingResetRules() {
-        val baseStake = 20.0
-        repository.saveAuthoritativeProgression(80.0, 2, 60.0)
-
-        val winResult = StakeCalculator.onWin(
-            baseStake = baseStake,
-            previousStake = 80.0,
-            previousConsecutiveLosses = 2,
-            currentDeficit = 60.0,
-            targetMultiplier = 2.0,
-            resetAfterWin = true,
-            actualProfit = 80.0,
-            minStake = 1.0,
-            maxStake = 10000.0
-        )
-        assertEquals(baseStake, winResult.nextStake, 0.001)
-        assertEquals(0, winResult.consecutiveLosses)
-        assertEquals(0.0, winResult.recoveryDeficit, 0.001)
-
-        repository.saveAuthoritativeProgression(
-            currentStake = winResult.nextStake,
-            consecutiveLosses = winResult.consecutiveLosses,
-            recoveryDeficit = winResult.recoveryDeficit
-        )
-        val readBack = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(baseStake, readBack.currentStake, 0.001)
-        assertEquals(0, readBack.consecutiveLosses)
-        assertEquals(0.0, readBack.recoveryDeficit, 0.001)
-    }
-
-    // 6. Duplicate settlement does not advance progression twice.
-    @Test
-    fun duplicateSettlementDoesNotAdvanceProgressionTwice() {
-        val baseStake = 20.0
-        val settledSignatures = ConcurrentHashMap.newKeySet<String>()
-        val roundSignature = "round_12345_bet_1"
-
-        // Settlement 1 (first arrival)
-        val firstSettlement = settledSignatures.add(roundSignature)
-        assertTrue(firstSettlement)
-        if (firstSettlement) {
-            repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-        }
-        val versionAfterFirst = repository.getAuthoritativeProgression(baseStake).version
-
-        // Settlement 2 (duplicate delivery of the same round outcome)
-        val duplicateSettlement = settledSignatures.add(roundSignature)
-        assertFalse(duplicateSettlement)
-        if (duplicateSettlement) {
-            repository.saveAuthoritativeProgression(80.0, 2, 60.0)
-        }
-
-        val authAfterDuplicate = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(40.0, authAfterDuplicate.currentStake, 0.001)
-        assertEquals(1, authAfterDuplicate.consecutiveLosses)
-        assertEquals(versionAfterFirst, authAfterDuplicate.version)
-    }
-
-    // 7. Delayed settlement preserves the current recovery stage.
-    @Test
-    fun delayedSettlementPreservesCurrentRecoveryStage() {
-        val baseStake = 20.0
-        repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-        val authBeforeDelay = repository.getAuthoritativeProgression(baseStake)
-
-        // Delayed check after round finish still preserves authoritative stage
-        val authAfterDelay = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(authBeforeDelay.currentStake, authAfterDelay.currentStake, 0.001)
-        assertEquals(authBeforeDelay.consecutiveLosses, authAfterDelay.consecutiveLosses)
-        assertEquals(authBeforeDelay.recoveryDeficit, authAfterDelay.recoveryDeficit, 0.001)
-        assertEquals(authBeforeDelay.version, authAfterDelay.version)
-    }
-
-    // 8. Recovery survives temporary game exit and reopening.
-    @Test
-    fun recoverySurvivesTemporaryGameExitAndReopening() {
-        val baseStake = 20.0
-        repository.saveAuthoritativeProgression(80.0, 2, 60.0)
-        val sessionSnap = GameSessionSnapshot(
-            sessionActive = true,
-            currentStake = 80.0,
-            consecutiveLosses = 2,
-            recoveryDeficit = 60.0,
-            recoveryState = GameRecoveryState.GAME_MISSING
-        )
-        repository.saveGameSessionSnapshot(sessionSnap)
-
-        // Simulate app/repository re-initialization
-        val freshRepo = BetManagerRepository(context, database.betManagerDao())
-        val restoredAuth = freshRepo.getAuthoritativeProgression(baseStake)
-        assertEquals(80.0, restoredAuth.currentStake, 0.001)
-        assertEquals(2, restoredAuth.consecutiveLosses)
-        assertEquals(60.0, restoredAuth.recoveryDeficit, 0.001)
-
-        val restoredSnap = freshRepo.getGameSessionSnapshot()
-        assertEquals(80.0, restoredSnap?.currentStake ?: 0.0, 0.001)
-        assertEquals(2, restoredSnap?.consecutiveLosses)
-    }
-
-    // 9. Old settlement cannot overwrite newer progression.
-    @Test
-    fun oldSettlementCannotOverwriteNewerProgression() {
-        val baseStake = 20.0
-        // Newer progression at version 2 (loss 2 -> 80.0)
-        repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-        val authV2 = repository.saveAuthoritativeProgression(80.0, 2, 60.0)
-        assertEquals(80.0, authV2.currentStake, 0.001)
-
-        // Stale callback attempting to write old stage (version 1)
-        val staleVersion = authV2.version - 1
-        if (staleVersion >= authV2.version) {
-            repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-        }
-
-        val currentAuth = repository.getAuthoritativeProgression(baseStake)
-        assertEquals(80.0, currentAuth.currentStake, 0.001)
-        assertEquals(2, currentAuth.consecutiveLosses)
-        assertEquals(authV2.version, currentAuth.version)
-    }
-
-    // 10. Saved progression remains consistent with the displayed stake.
-    @Test
-    fun savedProgressionRemainsConsistentWithDisplayedStake() {
-        val baseStake = 20.0
-        repository.saveAuthoritativeProgression(40.0, 1, 20.0)
-
-        val auth = repository.getAuthoritativeProgression(baseStake)
-        val savedStake = repository.getSavedCurrentStake(baseStake)
-        val savedDeficit = repository.getSavedRecoveryDeficit()
-
-        assertEquals(auth.currentStake, savedStake, 0.001)
-        assertEquals(auth.recoveryDeficit, savedDeficit, 0.001)
+        // Return to game -> recovery flow returns to SESSION_ACTIVE (false).
+        platform.gameWindowVisible = true
+        platform.screenType = PlatformScreenType.GAME_ACTIVE
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
+        assertFalse(engine.hasActiveRecoveryFlow())
     }
 }

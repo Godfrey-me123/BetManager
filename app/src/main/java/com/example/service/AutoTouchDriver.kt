@@ -115,9 +115,25 @@ data class StakeSyncResult(
 data class VerifiedStakeSnapshot(
     val value: Double,
     val text: String,
+    val formattedStake: String = text,
     val verifiedAtMs: Long,
     val fieldBounds: RectBounds,
-    val nodeId: String
+    val nodeId: String,
+    val viewId: String = "",
+    val progressionVersion: Long = -1L,
+    val gameId: String = "",
+    val packageName: String = "",
+    val sessionGeneration: Long = 0L,
+    val preparationGeneration: Long = 0L,
+    val verified: Boolean = true
+)
+
+data class PreparedStakeValidationResult(
+    val valid: Boolean,
+    val reason: String,
+    val snapshot: VerifiedStakeSnapshot? = null,
+    val liveReadBackText: String = "",
+    val liveReadBackValue: Double? = null
 )
 
 data class PreTapStakeVerification(
@@ -498,11 +514,134 @@ class AutoTouchDriver(
     var lastVerifiedStake: VerifiedStakeSnapshot? = null
         private set
 
+    private val preparationSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     @Volatile
     var lastOperationOrder: List<String> = emptyList()
 
     fun invalidateVerifiedStakeCache() {
         lastVerifiedStake = null
+    }
+
+    fun recordVerifiedPreparedStake(
+        value: Double,
+        text: String,
+        formattedStake: String,
+        fieldTarget: UiTarget,
+        progressionVersion: Long = -1L,
+        gameId: String = "",
+        packageName: String = "",
+        sessionGeneration: Long = 0L
+    ): VerifiedStakeSnapshot {
+        val snap = VerifiedStakeSnapshot(
+            value = value,
+            text = text,
+            formattedStake = formattedStake,
+            verifiedAtMs = platform.currentTimeMs(),
+            fieldBounds = fieldTarget.bounds,
+            nodeId = fieldTarget.nodeId,
+            viewId = fieldTarget.viewId,
+            progressionVersion = progressionVersion,
+            gameId = gameId,
+            packageName = packageName,
+            sessionGeneration = sessionGeneration,
+            preparationGeneration = preparationSeq.incrementAndGet(),
+            verified = true
+        )
+        lastVerifiedStake = snap
+        return snap
+    }
+
+    fun validatePreparedStake(
+        expectedValue: Double,
+        tolerance: Double,
+        expectedProgressionVersion: Long,
+        expectedGameId: String,
+        expectedPackageName: String,
+        expectedSessionGeneration: Long,
+        liveField: UiTarget?
+    ): PreparedStakeValidationResult {
+        val snap = lastVerifiedStake
+            ?: return PreparedStakeValidationResult(false, "No verified prepared stake cached")
+        if (!snap.verified) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(false, "Cached stake snapshot is marked unverified")
+        }
+        if (platform.hasImeWindow()) {
+            return PreparedStakeValidationResult(false, "Keyboard/IME window open before bet execution")
+        }
+        if (abs(snap.value - expectedValue) > tolerance) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Prepared stake ${snap.value} differs from authoritative stake $expectedValue"
+            )
+        }
+        if (expectedProgressionVersion >= 0L &&
+            (snap.progressionVersion < 0L || snap.progressionVersion != expectedProgressionVersion)
+        ) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Prepared stake progression version mismatch (${snap.progressionVersion} != $expectedProgressionVersion)"
+            )
+        }
+        if (expectedSessionGeneration > 0L && snap.sessionGeneration != expectedSessionGeneration) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Prepared stake session generation changed (${snap.sessionGeneration} != $expectedSessionGeneration)"
+            )
+        }
+        if (expectedPackageName.isNotBlank() &&
+            snap.packageName.isNotBlank() &&
+            !snap.packageName.equals(expectedPackageName, ignoreCase = true)
+        ) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Prepared stake package mismatch (${snap.packageName} != $expectedPackageName)"
+            )
+        }
+        if (expectedGameId.isNotBlank() &&
+            snap.gameId.isNotBlank() &&
+            !snap.gameId.equals(expectedGameId, ignoreCase = true)
+        ) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Prepared stake game mismatch (${snap.gameId} != $expectedGameId)"
+            )
+        }
+        if (liveField == null || !liveField.isVisible || !liveField.isEnabled || liveField.bounds.isEmpty) {
+            return PreparedStakeValidationResult(false, "Live stake field unavailable or disabled")
+        }
+        if (!boundsWithinTolerance(snap.fieldBounds, liveField.bounds, 16)) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(false, "Live stake field bounds moved since pre-edit")
+        }
+        if (snap.viewId.isNotBlank() && liveField.viewId.isNotBlank() && snap.viewId != liveField.viewId) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(false, "Live stake field viewId changed (${snap.viewId} -> ${liveField.viewId})")
+        }
+        val liveText = liveField.primaryText()
+        val liveVal = AccessibilityController.parseNumericValue(liveText)
+        if (liveVal == null || abs(liveVal - expectedValue) > tolerance) {
+            lastVerifiedStake = null
+            return PreparedStakeValidationResult(
+                false,
+                "Live stake field shows '$liveText', expected $expectedValue",
+                liveReadBackText = liveText,
+                liveReadBackValue = liveVal
+            )
+        }
+        return PreparedStakeValidationResult(
+            valid = true,
+            reason = "Prepared stake v${snap.progressionVersion} verified and ready",
+            snapshot = snap,
+            liveReadBackText = liveText,
+            liveReadBackValue = liveVal
+        )
     }
 
     fun getRecentTouchAudits(): List<TouchAuditEvent> = synchronized(auditLock) {
@@ -1129,9 +1268,15 @@ class AutoTouchDriver(
         preferredBetPanelBounds: RectBounds? = null,
         fastOnly: Boolean = false,
         allowAlreadySyncedWithImeOpen: Boolean = false,
-        shouldYield: () -> Boolean = { false }
+        forceWriteAndVerify: Boolean = false,
+        shouldYield: () -> Boolean = { false },
+        progressionVersion: Long = -1L,
+        gameId: String = "",
+        packageName: String = "",
+        sessionGeneration: Long = 0L
     ): StakeSyncResult {
         if (shouldYield()) {
+            invalidateVerifiedStakeCache()
             return StakeSyncResult(
                 success = false,
                 alreadySynced = false,
@@ -1145,6 +1290,7 @@ class AutoTouchDriver(
         fieldSyncMutex.lock()
         try {
             if (shouldYield()) {
+                invalidateVerifiedStakeCache()
                 return StakeSyncResult(
                     success = false,
                     alreadySynced = false,
@@ -1158,13 +1304,16 @@ class AutoTouchDriver(
             val actualFieldText = fieldTarget.text.ifBlank { fieldTarget.contentDescription }
             val currentVal = AccessibilityController.parseNumericValue(actualFieldText)
             val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
-            if (valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
-                lastVerifiedStake = VerifiedStakeSnapshot(
+            if (!forceWriteAndVerify && valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
+                recordVerifiedPreparedStake(
                     value = currentVal!!,
                     text = actualFieldText,
-                    verifiedAtMs = platform.currentTimeMs(),
-                    fieldBounds = fieldTarget.bounds,
-                    nodeId = fieldTarget.nodeId
+                    formattedStake = formattedStake,
+                    fieldTarget = fieldTarget,
+                    progressionVersion = progressionVersion,
+                    gameId = gameId,
+                    packageName = packageName,
+                    sessionGeneration = sessionGeneration
                 )
                 return StakeSyncResult(
                     success = true,
@@ -1187,19 +1336,22 @@ class AutoTouchDriver(
                 shouldYield = shouldYield
             )
             val yielded = !entry.success && entry.errorReason?.contains("Yielded", ignoreCase = true) == true
-            if (entry.success && entry.readBackValue != null) {
-                lastVerifiedStake = VerifiedStakeSnapshot(
+            if (entry.success && entry.readBackValue != null && !yielded && !shouldYield()) {
+                recordVerifiedPreparedStake(
                     value = entry.readBackValue,
                     text = entry.readBackText,
-                    verifiedAtMs = platform.currentTimeMs(),
-                    fieldBounds = fieldTarget.bounds,
-                    nodeId = fieldTarget.nodeId
+                    formattedStake = formattedStake,
+                    fieldTarget = fieldTarget,
+                    progressionVersion = progressionVersion,
+                    gameId = gameId,
+                    packageName = packageName,
+                    sessionGeneration = sessionGeneration
                 )
-            } else if (!entry.success) {
+            } else {
                 lastVerifiedStake = null
             }
             return StakeSyncResult(
-                success = entry.success,
+                success = entry.success && !yielded,
                 alreadySynced = false,
                 readBackText = entry.readBackText,
                 readBackValue = entry.readBackValue,
@@ -1207,6 +1359,9 @@ class AutoTouchDriver(
                 usedTouchTap = entry.usedTouchTap,
                 yieldedToPriority = yielded
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            invalidateVerifiedStakeCache()
+            throw e
         } finally {
             fieldSyncMutex.unlock()
         }
@@ -1214,8 +1369,8 @@ class AutoTouchDriver(
 
     /**
      * Immediate pre-tap verification without triggering an extra slow layout-settle scan when
-     * no keyboard was opened. Checks the live focused node first (O(1)), then fresh cache / sync result,
-     * falling back to a single field read only if needed.
+     * no keyboard was opened. When [requireLiveReadBack] is true, always reads and parses the live
+     * displayed stake node (never trusting cached pre-edit or prior sync text).
      */
     fun verifyStakeImmediatelyBeforeTap(
         fieldTarget: UiTarget,
@@ -1223,10 +1378,13 @@ class AutoTouchDriver(
         tolerance: Double,
         syncResult: StakeSyncResult,
         preferredBetPanelBounds: RectBounds? = null,
-        maxCacheAgeMs: Long = 1500L
+        maxCacheAgeMs: Long = 1500L,
+        requireLiveReadBack: Boolean = false,
+        knownLiveField: UiTarget? = null
     ): PreTapStakeVerification {
         val now = platform.currentTimeMs()
         val syncVal = syncResult.readBackValue ?: AccessibilityController.parseNumericValue(syncResult.readBackText)
+        val existingSnap = lastVerifiedStake
         val focused = platform.findFocusedInput()
         if (focused != null &&
             isFocusMatchingField(focused, fieldTarget.bounds, fieldTarget.bounds, platform.hasImeWindow()) &&
@@ -1239,9 +1397,17 @@ class AutoTouchDriver(
                 lastVerifiedStake = VerifiedStakeSnapshot(
                     value = focusedVal!!,
                     text = focusedText,
+                    formattedStake = existingSnap?.formattedStake ?: focusedText,
                     verifiedAtMs = now,
                     fieldBounds = fieldTarget.bounds,
-                    nodeId = focused.nodeId.ifBlank { fieldTarget.nodeId }
+                    nodeId = focused.nodeId.ifBlank { fieldTarget.nodeId },
+                    viewId = focused.viewId.ifBlank { existingSnap?.viewId ?: fieldTarget.viewId },
+                    progressionVersion = existingSnap?.progressionVersion ?: -1L,
+                    gameId = existingSnap?.gameId.orEmpty(),
+                    packageName = existingSnap?.packageName.orEmpty(),
+                    sessionGeneration = existingSnap?.sessionGeneration ?: 0L,
+                    preparationGeneration = existingSnap?.preparationGeneration ?: 0L,
+                    verified = true
                 )
                 return PreTapStakeVerification(
                     verified = true,
@@ -1251,9 +1417,7 @@ class AutoTouchDriver(
                     usedCachedReadBack = false
                 )
             }
-            // Only fail based on focused input if the node actually holds active input focus
-            // or if syncResult itself did not just verify the live field text.
-            if (focused.isFocused || !syncResult.success || syncVal == null || abs(syncVal - expectedValue) > tolerance) {
+            if (requireLiveReadBack || focused.isFocused || !syncResult.success || syncVal == null || abs(syncVal - expectedValue) > tolerance) {
                 lastVerifiedStake = null
                 return PreTapStakeVerification(
                     verified = false,
@@ -1266,47 +1430,78 @@ class AutoTouchDriver(
             }
         }
 
-        if (syncResult.success && syncVal != null && abs(syncVal - expectedValue) <= tolerance) {
-            lastVerifiedStake = VerifiedStakeSnapshot(
-                value = syncVal,
-                text = syncResult.readBackText,
-                verifiedAtMs = now,
-                fieldBounds = fieldTarget.bounds,
-                nodeId = fieldTarget.nodeId
-            )
-            return PreTapStakeVerification(
-                verified = true,
-                readBackText = syncResult.readBackText,
-                readBackValue = syncVal,
-                verifiedAtMs = now,
-                usedCachedReadBack = true
-            )
+        if (!requireLiveReadBack) {
+            if (syncResult.success && syncVal != null && abs(syncVal - expectedValue) <= tolerance) {
+                lastVerifiedStake = VerifiedStakeSnapshot(
+                    value = syncVal,
+                    text = syncResult.readBackText,
+                    formattedStake = existingSnap?.formattedStake ?: syncResult.readBackText,
+                    verifiedAtMs = now,
+                    fieldBounds = fieldTarget.bounds,
+                    nodeId = fieldTarget.nodeId,
+                    viewId = existingSnap?.viewId ?: fieldTarget.viewId,
+                    progressionVersion = existingSnap?.progressionVersion ?: -1L,
+                    gameId = existingSnap?.gameId.orEmpty(),
+                    packageName = existingSnap?.packageName.orEmpty(),
+                    sessionGeneration = existingSnap?.sessionGeneration ?: 0L,
+                    preparationGeneration = existingSnap?.preparationGeneration ?: 0L,
+                    verified = true
+                )
+                return PreTapStakeVerification(
+                    verified = true,
+                    readBackText = syncResult.readBackText,
+                    readBackValue = syncVal,
+                    verifiedAtMs = now,
+                    usedCachedReadBack = true
+                )
+            }
+
+            val cached = lastVerifiedStake
+            if (cached != null &&
+                cached.verified &&
+                (now - cached.verifiedAtMs) in 0L..maxCacheAgeMs &&
+                boundsWithinTolerance(cached.fieldBounds, fieldTarget.bounds, 16) &&
+                abs(cached.value - expectedValue) <= tolerance
+            ) {
+                return PreTapStakeVerification(
+                    verified = true,
+                    readBackText = cached.text,
+                    readBackValue = cached.value,
+                    verifiedAtMs = now,
+                    usedCachedReadBack = true
+                )
+            }
         }
 
-        val cached = lastVerifiedStake
-        if (cached != null &&
-            (now - cached.verifiedAtMs) in 0L..maxCacheAgeMs &&
-            boundsWithinTolerance(cached.fieldBounds, fieldTarget.bounds, 16) &&
-            abs(cached.value - expectedValue) <= tolerance
-        ) {
-            return PreTapStakeVerification(
-                verified = true,
-                readBackText = cached.text,
-                readBackValue = cached.value,
-                verifiedAtMs = now,
-                usedCachedReadBack = true
-            )
-        }
-
-        val liveField = findNodeMatchingBounds(fieldTarget.bounds, preferredBetPanelBounds)
+        val liveField = knownLiveField ?: findNodeMatchingBounds(fieldTarget.bounds, preferredBetPanelBounds)
         val liveText = liveField?.primaryText().orEmpty()
         val liveVal = AccessibilityController.parseNumericValue(liveText)
         val ok = liveVal != null && abs(liveVal - expectedValue) <= tolerance
+        val verifiedNow = platform.currentTimeMs()
+        if (ok) {
+            lastVerifiedStake = VerifiedStakeSnapshot(
+                value = liveVal!!,
+                text = liveText,
+                formattedStake = existingSnap?.formattedStake ?: liveText,
+                verifiedAtMs = verifiedNow,
+                fieldBounds = liveField?.bounds ?: fieldTarget.bounds,
+                nodeId = liveField?.nodeId ?: fieldTarget.nodeId,
+                viewId = liveField?.viewId?.ifBlank { existingSnap?.viewId.orEmpty() } ?: existingSnap?.viewId ?: fieldTarget.viewId,
+                progressionVersion = existingSnap?.progressionVersion ?: -1L,
+                gameId = existingSnap?.gameId.orEmpty(),
+                packageName = existingSnap?.packageName.orEmpty(),
+                sessionGeneration = existingSnap?.sessionGeneration ?: 0L,
+                preparationGeneration = existingSnap?.preparationGeneration ?: 0L,
+                verified = true
+            )
+        } else {
+            lastVerifiedStake = null
+        }
         return PreTapStakeVerification(
             verified = ok,
             readBackText = liveText,
             readBackValue = liveVal,
-            verifiedAtMs = platform.currentTimeMs(),
+            verifiedAtMs = verifiedNow,
             usedCachedReadBack = false,
             reason = if (ok) null else "Stake mismatch before tap (field shows '$liveText')"
         )
@@ -1652,8 +1847,12 @@ class AutoTouchDriver(
         settleIntervalMs: Long = 10L,
         timeoutMs: Long = 300L,
         preferredBetPanelBounds: RectBounds? = null,
-        preKeyboardBetBounds: RectBounds? = null
+        preKeyboardBetBounds: RectBounds? = null,
+        shouldYield: () -> Boolean = { false }
     ): LayoutSettleResult {
+        if (shouldYield()) {
+            return LayoutSettleResult(scan = null, failureReason = "Yielded to priority bet execution")
+        }
         var imeDismissAttempts = 0
         if (platform.hasImeWindow()) {
             performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
@@ -1664,15 +1863,26 @@ class AutoTouchDriver(
         var lastSettlingBounds: RectBounds? = null
 
         while (true) {
+            if (shouldYield()) {
+                return LayoutSettleResult(scan = null, failureReason = "Yielded to priority bet execution")
+            }
             val scan = platform.scanScreenWithPanel(preferredBetPanelBounds)
+            val sessionCtx = sessionContextProvider?.invoke()
+            val sessionGamePackage = sessionCtx?.first.orEmpty()
+            if (sessionGamePackage.isNotBlank() && scan.gameWindowFound && scan.packageName.isNotBlank()) {
+                if (!scan.packageName.equals(sessionGamePackage, ignoreCase = true) &&
+                    !scan.gameName.contains(sessionGamePackage, ignoreCase = true) &&
+                    !sessionGamePackage.contains(scan.packageName, ignoreCase = true)
+                ) {
+                    return LayoutSettleResult(
+                        scan = null,
+                        failureReason = "Game identity changed after keyboard close (${scan.packageName} vs session $sessionGamePackage)"
+                    )
+                }
+            }
+
             val imeStillOpen = scan.hasImeWindow || platform.hasImeWindow()
             if (imeStillOpen) {
-                // Never fire a second GLOBAL_ACTION_BACK — Samsung/Android back animations can lag
-                // slightly and a second back exits Chrome/the game to the home screen.
-                if (imeDismissAttempts == 0) {
-                    performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed.retry")
-                    imeDismissAttempts++
-                }
                 if (platform.currentTimeMs() >= deadline) {
                     return LayoutSettleResult(
                         scan = null,
