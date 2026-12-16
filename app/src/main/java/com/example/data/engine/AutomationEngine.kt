@@ -20,6 +20,7 @@ import com.example.service.AccessibilityController
 import com.example.service.AlarmAudioController
 import com.example.service.AutoTouchDriver
 import com.example.service.GamePhase
+import com.example.service.PlatformScreenType
 import com.example.service.RectBounds
 import com.example.service.ScanReason
 import com.example.service.ScanScheduler
@@ -2287,7 +2288,8 @@ class AutomationEngine(
         val currentlyRunning = _state.value.isRunning
         if (!sessionIntentionallyStopped) {
             val currentSnap = activeSessionSnapshot
-            if ((currentSnap == null || !currentSnap.hasIdentifiedGameAndPlatform) && map.gameWindowFound) {
+            val isActualGameActive = map.gameWindowFound && map.platformScreenType == PlatformScreenType.GAME_ACTIVE
+            if ((currentSnap == null || !currentSnap.hasIdentifiedGameAndPlatform) && isActualGameActive) {
                 val identified = buildUpdatedSessionSnapshot(
                     base = currentSnap,
                     map = map,

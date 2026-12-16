@@ -55,6 +55,14 @@ import com.example.data.model.BettingMode
 import com.example.data.model.StrategyConfig
 import com.example.ui.theme.EmeraldPrimary
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import com.example.service.AlarmAudioController
+import android.media.RingtoneManager
+import android.content.Intent
+import android.net.Uri
+
 @Composable
 fun SimpleSettingsScreen(
     config: StrategyConfig,
@@ -64,6 +72,8 @@ fun SimpleSettingsScreen(
     alertSoundEnabled: Boolean = true,
     alertVibrationEnabled: Boolean = true,
     gameExitAlarmEnabled: Boolean = true,
+    alarmSoundUri: String = "",
+    onAlarmSoundUriChange: (String) -> Unit = {},
     onBaseStakeChange: (Double) -> Unit = {},
     onAfterLossModeChange: (AfterLossMode) -> Unit = {},
     onAddAmountChange: (Double) -> Unit = {},
@@ -89,6 +99,28 @@ fun SimpleSettingsScreen(
     onSaveConfig: ((StrategyConfig) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val systemSoundLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val pickedUri: Uri? = result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+            onAlarmSoundUriChange(pickedUri?.toString().orEmpty())
+        }
+    }
+    val personalMusicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            onAlarmSoundUriChange(uri.toString())
+        }
+    }
     var baseStakeText by remember { mutableStateOf(config.baseStake.toString()) }
     var addAmountText by remember { mutableStateOf(config.addAmount.toString()) }
     var stopLossesText by remember { mutableStateOf(config.stopAfterLosses.toString()) }
@@ -661,6 +693,77 @@ fun SimpleSettingsScreen(
                             modifier = Modifier.testTag("game_exit_alarm_toggle")
                         )
                     }
+
+                    Text(
+                        text = "Alarm Sound",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (alarmSoundUri.isBlank()) "Current: Default System Alarm Sound" else "Current: $alarmSoundUri",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM or RingtoneManager.TYPE_NOTIFICATION)
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select Alarm Sound")
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, alarmSoundUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
+                                }
+                                systemSoundLauncher.launch(intent)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("choose_system_sound_button")
+                        ) {
+                            Text("System Sound", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                personalMusicLauncher.launch(arrayOf("audio/*"))
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("choose_my_music_button")
+                        ) {
+                            Text("My Music", maxLines = 1)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                AlarmAudioController.previewSoundUri(context, alarmSoundUri)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("preview_alarm_sound_button")
+                        ) {
+                            Text("Preview Sound", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onAlarmSoundUriChange("")
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("restore_default_sound_button")
+                        ) {
+                            Text("Restore Default", maxLines = 1)
+                        }
+                    }
+
                     if (isAlarmActive) {
                         OutlinedButton(
                             onClick = onCancelAlarm,

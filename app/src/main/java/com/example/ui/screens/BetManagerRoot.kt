@@ -84,6 +84,7 @@ fun BetManagerRoot(
     val alertSoundEnabled by viewModel.alertSoundEnabled.collectAsStateWithLifecycle()
     val alertVibrationEnabled by viewModel.alertVibrationEnabled.collectAsStateWithLifecycle()
     val gameExitAlarmEnabled by viewModel.gameExitAlarmEnabled.collectAsStateWithLifecycle()
+    val notificationSettings by viewModel.notificationSettings.collectAsStateWithLifecycle()
 
     fun selectTab(tab: BetManagerTab) {
         navController.navigate(tab.route) {
@@ -219,6 +220,8 @@ fun BetManagerRoot(
                             alertSoundEnabled = alertSoundEnabled,
                             alertVibrationEnabled = alertVibrationEnabled,
                             gameExitAlarmEnabled = gameExitAlarmEnabled,
+                            alarmSoundUri = notificationSettings.alarmSoundUri,
+                            onAlarmSoundUriChange = viewModel::updateAlarmSoundUri,
                             onBaseStakeChange = viewModel::updateBaseStake,
                             onAfterLossModeChange = viewModel::updateAfterLossMode,
                             onAddAmountChange = viewModel::updateAddAmount,

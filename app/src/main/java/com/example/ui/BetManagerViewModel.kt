@@ -381,6 +381,13 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun updateAlarmSoundUri(uri: String) {
+        viewModelScope.launch {
+            val s = repository.getNotificationSettings()
+            repository.saveNotificationSettings(s.copy(alarmSoundUri = uri))
+        }
+    }
+
     fun exitApp() {
         ScreenEarnerAccessibilityService.performFullExit(getApplication())
     }
