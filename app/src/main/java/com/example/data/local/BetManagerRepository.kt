@@ -261,19 +261,18 @@ class BetManagerRepository(
     }
 
     /**
-     * Clears only previously recorded game-session history tables (rounds, crash records,
-     * multiplier records, pattern occurrences) when starting a fresh play session, keeping
-     * settings, strategies, preferences, calibrated bounds, logs, notifications, and progression intact.
+     * Clears historical crash records, multiplier records, pattern occurrences, and unsettled/pre-today rounds,
+     * while strictly preserving today's settled betting records and daily limits across stop/start.
      */
     suspend fun clearRecordedGameData() {
-        dao.clearRounds()
+        dao.clearUnsettledAndHistoricalRounds(startOfTodayMs())
         dao.clearCrashRecords()
         dao.clearMultiplierRecords()
         dao.clearPatternOccurrences()
     }
 
     suspend fun clearHistoryData() {
-        dao.clearRounds()
+        dao.clearUnsettledAndHistoricalRounds(startOfTodayMs())
         dao.clearCrashRecords()
         dao.clearMultiplierRecords()
         dao.clearPatternOccurrences()
@@ -402,6 +401,10 @@ class BetManagerRepository(
         val current = prefs.getStringSet(KEY_CONSUMED_TRIGGERS, emptySet()) ?: emptySet()
         val updated = (current.filter { it != signature } + signature).takeLast(200).toSet()
         prefs.edit().putStringSet(KEY_CONSUMED_TRIGGERS, updated).apply()
+    }
+
+    fun clearConsumedTriggerSignatures() {
+        prefs.edit().remove(KEY_CONSUMED_TRIGGERS).apply()
     }
 
     fun getOverlayPosition(defaultX: Int, defaultY: Int): Pair<Int, Int> {
@@ -545,13 +548,93 @@ class BetManagerRepository(
         _gameExitAlarmFlow.value = enabled
     }
 
-    private fun startOfTodayMs(): Long {
+    fun startOfTodayMs(): Long {
         return Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
+    }
+
+    fun getLastVerifiedGameBalance(): Double? {
+        val str = prefs.getString(KEY_LAST_VERIFIED_GAME_BALANCE, null) ?: return null
+        return str.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    fun saveLastVerifiedGameBalance(balance: Double) {
+        prefs.edit().putString(KEY_LAST_VERIFIED_GAME_BALANCE, balance.toString()).apply()
+    }
+
+    fun getLastAcceptedBalanceReference(): Double? {
+        val str = prefs.getString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, null) ?: return null
+        return str.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    fun saveLastAcceptedBalanceReference(balance: Double) {
+        prefs.edit().putString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, balance.toString()).apply()
+    }
+
+    fun getCurrentCalculatedBaseStake(): Double? {
+        val str = prefs.getString(KEY_CURRENT_CALCULATED_BASE_STAKE, null) ?: return null
+        return str.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    fun saveCurrentCalculatedBaseStake(stake: Double) {
+        prefs.edit().putString(KEY_CURRENT_CALCULATED_BASE_STAKE, stake.toString()).apply()
+    }
+
+    fun isPendingGrowthRecalc(): Boolean = prefs.getBoolean(KEY_PENDING_GROWTH_RECALC, false)
+
+    fun setPendingGrowthRecalc(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_PENDING_GROWTH_RECALC, pending).apply()
+    }
+
+    fun isPendingDropRecalc(): Boolean = prefs.getBoolean(KEY_PENDING_DROP_RECALC, false)
+
+    fun setPendingDropRecalc(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_PENDING_DROP_RECALC, pending).apply()
+    }
+
+    fun resetBalanceRecalculationReferences(startingBalance: Double) {
+        prefs.edit()
+            .putString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, startingBalance.toString())
+            .putBoolean(KEY_PENDING_GROWTH_RECALC, false)
+            .putBoolean(KEY_PENDING_DROP_RECALC, false)
+            .apply()
+    }
+
+    fun resetTrackedSessionBalanceToStarting(startingBalance: Double) {
+        prefs.edit()
+            .putString(KEY_LAST_VERIFIED_GAME_BALANCE, startingBalance.toString())
+            .putString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, startingBalance.toString())
+            .putBoolean(KEY_PENDING_GROWTH_RECALC, false)
+            .putBoolean(KEY_PENDING_DROP_RECALC, false)
+            .putBoolean(KEY_BALANCE_VERIFIED_CURRENT_SESSION, false)
+            .apply()
+    }
+
+    fun isBalanceVerifiedForCurrentSession(): Boolean =
+        prefs.getBoolean(KEY_BALANCE_VERIFIED_CURRENT_SESSION, false)
+
+    fun setBalanceVerifiedForCurrentSession(verified: Boolean) {
+        prefs.edit().putBoolean(KEY_BALANCE_VERIFIED_CURRENT_SESSION, verified).apply()
+    }
+
+    fun isStoppedInvalidBalanceOrStake(): Boolean =
+        prefs.getBoolean(KEY_STOPPED_INVALID_BALANCE_OR_STAKE, false)
+
+    fun getStoppedInvalidBalanceReason(): String? =
+        prefs.getString(KEY_STOPPED_INVALID_BALANCE_REASON, null)
+
+    fun setStoppedInvalidBalanceOrStake(stopped: Boolean, reason: String? = null) {
+        val editor = prefs.edit().putBoolean(KEY_STOPPED_INVALID_BALANCE_OR_STAKE, stopped)
+        if (stopped && reason != null) {
+            editor.putString(KEY_STOPPED_INVALID_BALANCE_REASON, reason)
+        } else if (!stopped) {
+            editor.remove(KEY_STOPPED_INVALID_BALANCE_REASON)
+        }
+        editor.apply()
     }
 
     companion object {
@@ -584,5 +667,13 @@ class BetManagerRepository(
         private const val KEY_ALERT_VIBRATION = "alert_vibration_enabled"
         private const val KEY_GAME_EXIT_ALARM = "game_exit_alarm_enabled"
         private const val KEY_GAME_SESSION_SNAPSHOT = "game_session_snapshot_json"
+        private const val KEY_LAST_VERIFIED_GAME_BALANCE = "last_verified_game_balance"
+        private const val KEY_LAST_ACCEPTED_BALANCE_REFERENCE = "last_accepted_balance_reference"
+        private const val KEY_CURRENT_CALCULATED_BASE_STAKE = "current_calculated_base_stake"
+        private const val KEY_PENDING_GROWTH_RECALC = "pending_growth_recalc"
+        private const val KEY_PENDING_DROP_RECALC = "pending_drop_recalc"
+        private const val KEY_BALANCE_VERIFIED_CURRENT_SESSION = "balance_verified_current_session"
+        private const val KEY_STOPPED_INVALID_BALANCE_OR_STAKE = "stopped_invalid_balance_or_stake"
+        private const val KEY_STOPPED_INVALID_BALANCE_REASON = "stopped_invalid_balance_reason"
     }
 }

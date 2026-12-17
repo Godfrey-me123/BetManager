@@ -37,6 +37,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,8 +73,12 @@ fun SimpleHomeScreen(
     onCancelAlarm: () -> Unit = {},
     onSwitchToOverlay: () -> Unit = {},
     onExitApp: () -> Unit = {},
+    onClearHistory: () -> Unit = {},
+    onRestartSession: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var showClearHistoryDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var showRestartSessionDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val statusColor by animateColorAsState(
         targetValue = when {
             !engineState.serviceConnected -> CoralDanger
@@ -747,10 +752,84 @@ fun SimpleHomeScreen(
                                 }
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = { showClearHistoryDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("clear_history_button")
+                            ) {
+                                Text("Clear History")
+                            }
+                            androidx.compose.material3.OutlinedButton(
+                                onClick = { showRestartSessionDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("restart_session_button")
+                            ) {
+                                Text("Restart Session")
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showClearHistoryDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            title = { Text("Clear Observation History") },
+            text = { Text("Historical crash, multiplier, and pattern observation records will be deleted. Saved strategies, preferences, current balance, and today's settled profits remain preserved.") },
+            confirmButton = {
+                androidx.compose.material3.Button(
+                    onClick = {
+                        showClearHistoryDialog = false
+                        onClearHistory()
+                    },
+                    modifier = Modifier.testTag("confirm_clear_history_button")
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { showClearHistoryDialog = false }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRestartSessionDialog) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showRestartSessionDialog = false },
+            title = { Text("Restart Play Session") },
+            text = { Text("Current automation will stop. Session progress, recovery state, and tracked session balance will be reset to configured starting values. Daily settled records and strategies remain preserved.") },
+            confirmButton = {
+                androidx.compose.material3.Button(
+                    onClick = {
+                        showRestartSessionDialog = false
+                        onRestartSession()
+                    },
+                    modifier = Modifier.testTag("confirm_restart_session_button"),
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = CoralDanger)
+                ) {
+                    Text("Restart")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    onClick = { showRestartSessionDialog = false }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

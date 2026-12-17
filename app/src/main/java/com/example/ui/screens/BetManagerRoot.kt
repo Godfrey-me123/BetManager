@@ -185,7 +185,9 @@ fun BetManagerRoot(
                             onExitApp = {
                                 viewModel.exitApp()
                                 onExitActivity()
-                            }
+                            },
+                            onClearHistory = viewModel::clearHistory,
+                            onRestartSession = viewModel::restartSession
                         )
                     }
                     composable(BetManagerTab.STRATEGY.route) {

@@ -171,6 +171,50 @@ object StakeCalculator {
         )
     }
 
+    fun calculatePercentageBaseStake(balance: Double, percentage: Double): Double {
+        if (!balance.isFinite() || balance <= 0.0 || !percentage.isFinite() || percentage <= 0.0) {
+            return 0.0
+        }
+        return roundCurrency(balance * (percentage / 100.0))
+    }
+
+    fun computeGrowthPercentage(currentBalance: Double, referenceBalance: Double): Double {
+        if (!currentBalance.isFinite() || !referenceBalance.isFinite() || referenceBalance <= 0.0) {
+            return 0.0
+        }
+        if (currentBalance <= referenceBalance) return 0.0
+        return ((currentBalance - referenceBalance) / referenceBalance) * 100.0
+    }
+
+    fun computeDropPercentage(currentBalance: Double, referenceBalance: Double): Double {
+        if (!currentBalance.isFinite() || !referenceBalance.isFinite() || referenceBalance <= 0.0) {
+            return 0.0
+        }
+        if (currentBalance >= referenceBalance) return 0.0
+        return ((referenceBalance - currentBalance) / referenceBalance) * 100.0
+    }
+
+    fun applyDownwardStakeProtection(
+        calculatedStake: Double,
+        currentBaseStake: Double,
+        minPermittedBaseStake: Double = 1.0,
+        gameMinStake: Double = 0.0,
+        gameMaxStake: Double = 0.0
+    ): Double {
+        val safeMinPermitted = if (minPermittedBaseStake.isFinite() && minPermittedBaseStake > 0.0) {
+            roundCurrency(minPermittedBaseStake)
+        } else {
+            1.0
+        }
+        val flooredCalculated = calculatedStake.coerceAtLeast(safeMinPermitted)
+        val cappedDownward = if (currentBaseStake.isFinite() && currentBaseStake > 0.0 && flooredCalculated < currentBaseStake) {
+            maxOf(flooredCalculated, roundCurrency(currentBaseStake - 1.0)).coerceAtLeast(safeMinPermitted)
+        } else {
+            flooredCalculated
+        }
+        return clampStake(cappedDownward, gameMinStake, gameMaxStake)
+    }
+
     fun clampStake(value: Double, minStake: Double = 0.0, maxStake: Double = 0.0): Double {
         var result = roundCurrency(value.coerceAtLeast(0.01))
         if (minStake > 0.0) {

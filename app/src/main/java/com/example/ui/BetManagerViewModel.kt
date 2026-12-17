@@ -224,7 +224,26 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     fun saveStrategyConfig(updated: StrategyConfig) {
         val synced = updated.normalized()
         viewModelScope.launch {
+            val prev = repository.getConfig()
             repository.saveConfig(synced)
+            val balanceParamsChanged = prev.autoBalanceBaseStakeEnabled != synced.autoBalanceBaseStakeEnabled ||
+                kotlin.math.abs(prev.startingBalance - synced.startingBalance) > 0.001 ||
+                kotlin.math.abs(prev.baseStakePercentage - synced.baseStakePercentage) > 0.001 ||
+                kotlin.math.abs(prev.minPermittedBaseStake - synced.minPermittedBaseStake) > 0.001
+            if (synced.autoBalanceBaseStakeEnabled && !engine.hasActiveBetLock() &&
+                (balanceParamsChanged || repository.getCurrentCalculatedBaseStake() == null)
+            ) {
+                val minPermitted = synced.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                val rawCalc = StakeCalculator.calculatePercentageBaseStake(synced.startingBalance, synced.baseStakePercentage)
+                val effectiveCalc = StakeCalculator.clampStake(
+                    rawCalc.coerceAtLeast(minPermitted),
+                    synced.minStake,
+                    synced.maxStake
+                )
+                repository.saveCurrentCalculatedBaseStake(effectiveCalc)
+                repository.resetBalanceRecalculationReferences(synced.startingBalance)
+                repository.setStoppedInvalidBalanceOrStake(false, null)
+            }
             engine.syncStakeWithConfig(resetProgression = false)
             repository.log(
                 LogCategory.STRATEGY,
@@ -247,6 +266,24 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun cancelActiveAlarm() {
         engine.cancelActiveAlarm()
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            val cleared = engine.clearHistory()
+            if (!cleared) {
+                repository.log(LogCategory.STRATEGY, "Clear History skipped: bet active or pending")
+            }
+        }
+    }
+
+    fun restartSession() {
+        viewModelScope.launch {
+            val restarted = engine.restartSession()
+            if (!restarted) {
+                repository.log(LogCategory.STRATEGY, "Restart Session skipped: bet active or pending")
+            }
+        }
     }
 
     fun switchToOverlayMode(onMinimized: () -> Unit = {}) {

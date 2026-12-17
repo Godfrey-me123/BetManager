@@ -90,6 +90,9 @@ interface BetManagerDao {
     suspend fun clearLogs()
 
     // ---- session wipe (app closed / exited / fresh launch) ----
+    @Query("DELETE FROM round_records WHERE NOT (stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL AND timestampMs >= :dayStartMs)")
+    suspend fun clearUnsettledAndHistoricalRounds(dayStartMs: Long)
+
     @Query("DELETE FROM round_records")
     suspend fun clearRounds()
 

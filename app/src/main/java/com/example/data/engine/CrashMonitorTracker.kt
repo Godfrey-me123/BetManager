@@ -17,7 +17,9 @@ data class CrashMonitorUpdate(
     val monitoredCrashCount: Int,
     val latestCrashMultiplier: Double?,
     val summary: String,
-    val diagnosticEvent: String? = null
+    val diagnosticEvent: String? = null,
+    val roundCrashConfirmed: Boolean = false,
+    val sawFlightSinceLastCrash: Boolean = false
 )
 
 /**
@@ -98,13 +100,28 @@ class CrashMonitorTracker {
                 status = CrashMonitorStatus.BASELINE_CAPTURED
                 summary = "Baseline captured (${currentRibbon.size} shown, 0 imported)"
                 val diag = "Baseline captured: ribbon=[${currentRibbon.joinToString(",") { formatMult(it) }}], count=${currentRibbon.size}"
+                initialBannerObserved = true
+                if (bannerCrash != null) {
+                    pendingCrashFromBanner = bannerCrash
+                    pendingBannerAwaitingRibbon = false
+                    lastBannerCrashRecordedAtMs = nowMs
+                }
+                if (map.phase == GamePhase.IN_FLIGHT) {
+                    sawFlightSinceLastRecordedCrash = true
+                }
+                previousPhase = map.phase
+                val confirmedOnBaseline = map.phase == GamePhase.CRASHED &&
+                    map.liveMultiplier == null &&
+                    map.cashOutButton == null
                 return CrashMonitorUpdate(
                     newCrashMultipliers = emptyList(),
                     status = status,
                     monitoredCrashCount = monitoredCrashCount,
                     latestCrashMultiplier = latestCrashMultiplier,
                     summary = summary,
-                    diagnosticEvent = diag
+                    diagnosticEvent = diag,
+                    roundCrashConfirmed = confirmedOnBaseline,
+                    sawFlightSinceLastCrash = sawFlightSinceLastRecordedCrash
                 )
             } else {
                 val shiftResult = alignRibbon(baselineRibbon, currentRibbon)
@@ -123,13 +140,22 @@ class CrashMonitorTracker {
                         baselineRibbon = currentRibbon
                         status = CrashMonitorStatus.BASELINE_CAPTURED
                         summary = "Ribbon re-anchored (0 imported)"
+                        if (map.phase == GamePhase.IN_FLIGHT) {
+                            sawFlightSinceLastRecordedCrash = true
+                        }
+                        previousPhase = map.phase
+                        val confirmedOnJump = map.phase == GamePhase.CRASHED &&
+                            map.liveMultiplier == null &&
+                            map.cashOutButton == null
                         return CrashMonitorUpdate(
                             newCrashMultipliers = emptyList(),
                             status = status,
                             monitoredCrashCount = monitoredCrashCount,
                             latestCrashMultiplier = latestCrashMultiplier,
                             summary = summary,
-                            diagnosticEvent = diag
+                            diagnosticEvent = diag,
+                            roundCrashConfirmed = confirmedOnJump,
+                            sawFlightSinceLastCrash = sawFlightSinceLastRecordedCrash
                         )
                     }
                     is RibbonAlignment.NewHead -> {
@@ -220,13 +246,17 @@ class CrashMonitorTracker {
         }
 
         previousPhase = map.phase
+        val confirmedCrash = newlyRecorded.isNotEmpty() ||
+            (map.phase == GamePhase.CRASHED && map.liveMultiplier == null && map.cashOutButton == null)
 
         return CrashMonitorUpdate(
             newCrashMultipliers = newlyRecorded,
             status = status,
             monitoredCrashCount = monitoredCrashCount,
             latestCrashMultiplier = latestCrashMultiplier,
-            summary = summary
+            summary = summary,
+            roundCrashConfirmed = confirmedCrash,
+            sawFlightSinceLastCrash = sawFlightSinceLastRecordedCrash
         )
     }
 

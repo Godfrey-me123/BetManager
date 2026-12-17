@@ -17,6 +17,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -72,11 +73,18 @@ data class TouchSafetyResult(
     val reason: String
 )
 
+enum class GestureDispatchStatus {
+    COMPLETED,
+    CANCELLED,
+    UNCERTAIN_TIMEOUT
+}
+
 enum class ClickOutcome {
     CLICKED_NODE,
     TAPPED_GESTURE,
     SKIPPED_DEBOUNCE,
     REFUSED_DISABLED,
+    UNCERTAIN_TIMEOUT,
     FAILED
 }
 
@@ -163,11 +171,18 @@ interface DriverPlatform {
     fun hasExternalWindowAt(bounds: RectBounds): Boolean = false
     fun findNode(query: String, editableOnly: Boolean): UiTarget?
     fun findFocusedInput(): UiTarget?
+    fun refreshNode(
+        nodeId: String,
+        expectedBounds: RectBounds? = null,
+        preferredViewId: String? = null
+    ): UiTarget? = null
     fun hasImeWindow(): Boolean
     fun performNodeClick(nodeId: String): Boolean
     fun performFocus(nodeId: String): Boolean = false
     fun performSetText(nodeId: String, text: String): Boolean
     suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long = 75L): Boolean
+    suspend fun dispatchTapGestureDetailed(x: Float, y: Float, durationMs: Long = 75L): GestureDispatchStatus =
+        if (dispatchTapGesture(x, y, durationMs)) GestureDispatchStatus.COMPLETED else GestureDispatchStatus.CANCELLED
     fun performGlobalBack(): Boolean
     fun openUrlInPackage(url: String, packageName: String): Boolean = false
     fun findVisibleClickableTargets(): List<UiTarget> = emptyList()
@@ -180,7 +195,8 @@ interface DriverPlatform {
  */
 class AndroidAccessibilityPlatform(
     private val service: AccessibilityService,
-    private val onPassThroughRequested: ((Boolean) -> Unit)? = null
+    private val onPassThroughRequested: ((Boolean) -> Unit)? = null,
+    private val isPointOverOverlay: ((Float, Float) -> Boolean)? = null
 ) : DriverPlatform {
 
     override val ownPackageName: String get() = service.packageName
@@ -378,6 +394,50 @@ class AndroidAccessibilityPlatform(
         return null
     }
 
+    override fun refreshNode(
+        nodeId: String,
+        expectedBounds: RectBounds?,
+        preferredViewId: String?
+    ): UiTarget? {
+        if (nodeId.isBlank()) return null
+        val node = nodeRegistry[nodeId] ?: return null
+        val refreshed = runCatching { node.refresh() }.getOrDefault(false)
+        if (!refreshed || !node.isVisibleToUser) return null
+        val rect = Rect().also(node::getBoundsInScreen)
+        val rectBounds = RectBounds.fromAndroidRect(rect)
+        if (rectBounds.isEmpty) return null
+        if (expectedBounds != null && !expectedBounds.isEmpty) {
+            val tol = 48
+            val nearBounds = rectBounds.overlaps(expectedBounds) || (
+                abs(rectBounds.left - expectedBounds.left) <= tol &&
+                    abs(rectBounds.top - expectedBounds.top) <= tol &&
+                    abs(rectBounds.right - expectedBounds.right) <= tol &&
+                    abs(rectBounds.bottom - expectedBounds.bottom) <= tol
+                )
+            if (!nearBounds) return null
+        }
+        val viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty()
+        if (!preferredViewId.isNullOrBlank() && viewId.isNotBlank() && viewId != preferredViewId) {
+            return null
+        }
+        return UiTarget(
+            nodeId = nodeId,
+            bounds = rectBounds,
+            text = node.text?.toString().orEmpty(),
+            contentDescription = node.contentDescription?.toString().orEmpty(),
+            hintText = node.hintText?.toString().orEmpty(),
+            viewId = viewId,
+            className = node.className?.toString().orEmpty(),
+            isEditable = node.isEditable,
+            isEnabled = node.isEnabled,
+            isClickable = node.isClickable,
+            isVisible = node.isVisibleToUser,
+            isChecked = if (node.isCheckable) node.isChecked else null,
+            isCheckable = node.isCheckable,
+            isFocused = node.isFocused
+        )
+    }
+
     private fun findFocusedEditableFallback(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
         while (queue.isNotEmpty()) {
@@ -431,21 +491,31 @@ class AndroidAccessibilityPlatform(
     }
 
     override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean =
-        withContext(Dispatchers.Main) {
-            val metrics = runCatching { service.resources.displayMetrics }.getOrNull()
-            val maxW = (metrics?.widthPixels ?: 0).toFloat()
-            val maxH = (metrics?.heightPixels ?: 0).toFloat()
-            val tapX = if (maxW > 4f) x.coerceIn(1f, maxW - 2f) else x.coerceAtLeast(1f)
-            val tapY = if (maxH > 4f) y.coerceIn(1f, maxH - 2f) else y.coerceAtLeast(1f)
+        dispatchTapGestureDetailed(x, y, durationMs) == GestureDispatchStatus.COMPLETED
 
+    override suspend fun dispatchTapGestureDetailed(
+        x: Float,
+        y: Float,
+        durationMs: Long
+    ): GestureDispatchStatus = withContext(Dispatchers.Main) {
+        val metrics = runCatching { service.resources.displayMetrics }.getOrNull()
+        val maxW = (metrics?.widthPixels ?: 0).toFloat()
+        val maxH = (metrics?.heightPixels ?: 0).toFloat()
+        val tapX = if (maxW > 4f) x.coerceIn(1f, maxW - 2f) else x.coerceAtLeast(1f)
+        val tapY = if (maxH > 4f) y.coerceIn(1f, maxH - 2f) else y.coerceAtLeast(1f)
+
+        val needsPassThrough = onPassThroughRequested != null &&
+            (isPointOverOverlay == null || isPointOverOverlay.invoke(tapX, tapY))
+        if (needsPassThrough) {
             onPassThroughRequested?.invoke(true)
-            if (onPassThroughRequested != null) {
-                // Allow SurfaceFlinger / WindowManager enough time to commit FLAG_NOT_TOUCHABLE
-                delay(65L)
-            }
-            try {
-                suspendCancellableCoroutine { cont ->
-                    val safeDuration = durationMs.coerceIn(50L, GestureDescription.getMaxGestureDuration())
+            // Allow SurfaceFlinger / WindowManager enough time to commit FLAG_NOT_TOUCHABLE
+            delay(65L)
+        }
+        try {
+            val safeDuration = durationMs.coerceIn(50L, GestureDescription.getMaxGestureDuration())
+            val callbackTimeoutMs = (safeDuration + 300L).coerceAtLeast(350L)
+            withTimeoutOrNull(callbackTimeoutMs) {
+                suspendCancellableCoroutine<GestureDispatchStatus> { cont ->
                     val path = Path().apply {
                         moveTo(tapX, tapY)
                         lineTo(tapX, tapY)
@@ -455,22 +525,25 @@ class AndroidAccessibilityPlatform(
                         .build()
                     val accepted = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
                         override fun onCompleted(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(true)
+                            if (cont.isActive) cont.resume(GestureDispatchStatus.COMPLETED)
                         }
 
                         override fun onCancelled(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(false)
+                            if (cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
                         }
                     }, mainHandler)
-                    if (!accepted && cont.isActive) cont.resume(false)
+                    if (!accepted && cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
                 }
-            } finally {
+            } ?: GestureDispatchStatus.UNCERTAIN_TIMEOUT
+        } finally {
+            if (needsPassThrough) {
                 withContext(NonCancellable) {
                     delay(20L)
                     onPassThroughRequested?.invoke(false)
                 }
             }
         }
+    }
 
     override fun performGlobalBack(): Boolean {
         // Never dispatch Android Back unless an actual bottom-anchored keyboard window is still open;
@@ -966,39 +1039,57 @@ class AutoTouchDriver(
             tapY = y,
             screen = screen
         )
-        val tapped = gestureMutex.let { m ->
+        val gestureDurationMs = if (actionType == TouchActionType.BET_TAP) 50L else 75L
+        val tapStatus = gestureMutex.let { m ->
             m.lock()
             try {
-                platform.dispatchTapGesture(x, y, 75L)
+                platform.dispatchTapGestureDetailed(x, y, gestureDurationMs)
             } finally {
                 m.unlock()
             }
         }
-        return if (tapped) {
-            recordTap(x, y, platform.currentTimeMs(), debounceGroup)
-            recordAuditEvent(
-                sourceFunction = sourceFunction,
-                actionType = actionType,
-                decision = TouchAuditDecision.DISPATCHED,
-                reason = "Tapped coordinates (${x.toInt()},${y.toInt()})",
-                target = targetHint,
-                tapX = x,
-                tapY = y,
-                screen = screen
-            )
-            ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped coordinates (${x.toInt()},${y.toInt()})")
-        } else {
-            recordAuditEvent(
-                sourceFunction = sourceFunction,
-                actionType = actionType,
-                decision = TouchAuditDecision.FAILED,
-                reason = "Gesture tap cancelled at (${x.toInt()},${y.toInt()})",
-                target = targetHint,
-                tapX = x,
-                tapY = y,
-                screen = screen
-            )
-            ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled at (${x.toInt()},${y.toInt()})")
+        return when (tapStatus) {
+            GestureDispatchStatus.COMPLETED -> {
+                recordTap(x, y, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction = sourceFunction,
+                    actionType = actionType,
+                    decision = TouchAuditDecision.DISPATCHED,
+                    reason = "Tapped coordinates (${x.toInt()},${y.toInt()})",
+                    target = targetHint,
+                    tapX = x,
+                    tapY = y,
+                    screen = screen
+                )
+                ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped coordinates (${x.toInt()},${y.toInt()})")
+            }
+            GestureDispatchStatus.UNCERTAIN_TIMEOUT -> {
+                recordTap(x, y, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction = sourceFunction,
+                    actionType = actionType,
+                    decision = TouchAuditDecision.FAILED,
+                    reason = "Gesture callback timed out at (${x.toInt()},${y.toInt()}) — uncertain",
+                    target = targetHint,
+                    tapX = x,
+                    tapY = y,
+                    screen = screen
+                )
+                ClickResult(ClickOutcome.UNCERTAIN_TIMEOUT, "Gesture callback timed out at (${x.toInt()},${y.toInt()}) — uncertain")
+            }
+            GestureDispatchStatus.CANCELLED -> {
+                recordAuditEvent(
+                    sourceFunction = sourceFunction,
+                    actionType = actionType,
+                    decision = TouchAuditDecision.FAILED,
+                    reason = "Gesture tap cancelled at (${x.toInt()},${y.toInt()})",
+                    target = targetHint,
+                    tapX = x,
+                    tapY = y,
+                    screen = screen
+                )
+                ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled at (${x.toInt()},${y.toInt()})")
+            }
         }
     }
 
@@ -1100,33 +1191,48 @@ class AutoTouchDriver(
             screen = activeScreen
         )
 
+        val gestureDurationMs = if (actionType == TouchActionType.BET_TAP) 50L else 75L
         if (platform.preferRealTouchGesture) {
             gestureMutex.lock()
-            val tapped = try {
-                platform.dispatchTapGesture(cx, cy, 75L)
+            val tapStatus = try {
+                platform.dispatchTapGestureDetailed(cx, cy, gestureDurationMs)
             } finally {
                 gestureMutex.unlock()
             }
-            if (tapped) {
-                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
-                recordAuditEvent(
-                    sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
-                    "Tapped center via real touch (${cx.toInt()},${cy.toInt()})",
-                    target, cx, cy, activeScreen
-                )
-                return ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via real touch (${cx.toInt()},${cy.toInt()})")
+            when (tapStatus) {
+                GestureDispatchStatus.COMPLETED -> {
+                    recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                    recordAuditEvent(
+                        sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                        "Tapped center via real touch (${cx.toInt()},${cy.toInt()})",
+                        target, cx, cy, activeScreen
+                    )
+                    return ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via real touch (${cx.toInt()},${cy.toInt()})")
+                }
+                GestureDispatchStatus.UNCERTAIN_TIMEOUT -> {
+                    // Gesture was accepted by Android; do NOT fall back to performNodeClick to avoid double-clicking.
+                    recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                    recordAuditEvent(
+                        sourceFunction, actionType, TouchAuditDecision.FAILED,
+                        "Gesture callback timed out (${cx.toInt()},${cy.toInt()}) — treating tap as uncertain",
+                        target, cx, cy, activeScreen
+                    )
+                    return ClickResult(ClickOutcome.UNCERTAIN_TIMEOUT, "Gesture callback timed out — treating tap as uncertain")
+                }
+                GestureDispatchStatus.CANCELLED -> {
+                    if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
+                        recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                        recordAuditEvent(
+                            sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                            "Clicked node fallback",
+                            target, cx, cy, activeScreen
+                        )
+                        return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node fallback")
+                    }
+                    recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
+                    return ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
+                }
             }
-            if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
-                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
-                recordAuditEvent(
-                    sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
-                    "Clicked node fallback",
-                    target, cx, cy, activeScreen
-                )
-                return ClickResult(ClickOutcome.CLICKED_NODE, "Clicked node fallback")
-            }
-            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
-            return ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
         }
 
         if (target.nodeId.isNotBlank() && platform.performNodeClick(target.nodeId)) {
@@ -1136,22 +1242,34 @@ class AutoTouchDriver(
         }
 
         gestureMutex.lock()
-        val tapped = try {
-            platform.dispatchTapGesture(cx, cy, 50L)
+        val tapStatus = try {
+            platform.dispatchTapGestureDetailed(cx, cy, 50L)
         } finally {
             gestureMutex.unlock()
         }
-        return if (tapped) {
-            recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
-            recordAuditEvent(
-                sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
-                "Tapped center via gesture (${cx.toInt()},${cy.toInt()})",
-                target, cx, cy, activeScreen
-            )
-            ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via gesture (${cx.toInt()},${cy.toInt()})")
-        } else {
-            recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
-            ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
+        return when (tapStatus) {
+            GestureDispatchStatus.COMPLETED -> {
+                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction, actionType, TouchAuditDecision.DISPATCHED,
+                    "Tapped center via gesture (${cx.toInt()},${cy.toInt()})",
+                    target, cx, cy, activeScreen
+                )
+                ClickResult(ClickOutcome.TAPPED_GESTURE, "Tapped center via gesture (${cx.toInt()},${cy.toInt()})")
+            }
+            GestureDispatchStatus.UNCERTAIN_TIMEOUT -> {
+                recordTap(cx, cy, platform.currentTimeMs(), debounceGroup)
+                recordAuditEvent(
+                    sourceFunction, actionType, TouchAuditDecision.FAILED,
+                    "Gesture callback timed out (${cx.toInt()},${cy.toInt()}) — treating tap as uncertain",
+                    target, cx, cy, activeScreen
+                )
+                ClickResult(ClickOutcome.UNCERTAIN_TIMEOUT, "Gesture callback timed out — treating tap as uncertain")
+            }
+            GestureDispatchStatus.CANCELLED -> {
+                recordAuditEvent(sourceFunction, actionType, TouchAuditDecision.FAILED, "Gesture tap cancelled", target, cx, cy, activeScreen)
+                ClickResult(ClickOutcome.FAILED, "Gesture tap cancelled")
+            }
         }
     }
 
@@ -1385,6 +1503,70 @@ class AutoTouchDriver(
         val now = platform.currentTimeMs()
         val syncVal = syncResult.readBackValue ?: AccessibilityController.parseNumericValue(syncResult.readBackText)
         val existingSnap = lastVerifiedStake
+        if (knownLiveField != null) {
+            val knownText = knownLiveField.primaryText()
+            val knownVal = AccessibilityController.parseNumericValue(knownText)
+            if (knownText.isNotBlank() && (knownVal == null || abs(knownVal - expectedValue) > tolerance)) {
+                lastVerifiedStake = null
+                return PreTapStakeVerification(
+                    verified = false,
+                    readBackText = knownText,
+                    readBackValue = knownVal,
+                    verifiedAtMs = now,
+                    usedCachedReadBack = false,
+                    reason = "Stake mismatch before tap (field shows '$knownText')"
+                )
+            }
+        }
+        val refreshedNode = if (fieldTarget.nodeId.isNotBlank()) {
+            platform.refreshNode(
+                nodeId = fieldTarget.nodeId,
+                expectedBounds = fieldTarget.bounds,
+                preferredViewId = fieldTarget.viewId.takeIf { it.isNotBlank() }
+            )
+        } else {
+            null
+        }
+        if (refreshedNode != null && refreshedNode.primaryText().isNotBlank()) {
+            val refreshedText = refreshedNode.primaryText()
+            val refreshedVal = AccessibilityController.parseNumericValue(refreshedText)
+            val ok = refreshedVal != null && abs(refreshedVal - expectedValue) <= tolerance
+            if (ok) {
+                lastVerifiedStake = VerifiedStakeSnapshot(
+                    value = refreshedVal!!,
+                    text = refreshedText,
+                    formattedStake = existingSnap?.formattedStake ?: refreshedText,
+                    verifiedAtMs = now,
+                    fieldBounds = refreshedNode.bounds,
+                    nodeId = refreshedNode.nodeId.ifBlank { fieldTarget.nodeId },
+                    viewId = refreshedNode.viewId.ifBlank { existingSnap?.viewId ?: fieldTarget.viewId },
+                    progressionVersion = existingSnap?.progressionVersion ?: -1L,
+                    gameId = existingSnap?.gameId.orEmpty(),
+                    packageName = existingSnap?.packageName.orEmpty(),
+                    sessionGeneration = existingSnap?.sessionGeneration ?: 0L,
+                    preparationGeneration = existingSnap?.preparationGeneration ?: 0L,
+                    verified = true
+                )
+                return PreTapStakeVerification(
+                    verified = true,
+                    readBackText = refreshedText,
+                    readBackValue = refreshedVal,
+                    verifiedAtMs = now,
+                    usedCachedReadBack = false
+                )
+            }
+            if (requireLiveReadBack || !syncResult.success || syncVal == null || abs(syncVal - expectedValue) > tolerance) {
+                lastVerifiedStake = null
+                return PreTapStakeVerification(
+                    verified = false,
+                    readBackText = refreshedText,
+                    readBackValue = refreshedVal,
+                    verifiedAtMs = now,
+                    usedCachedReadBack = false,
+                    reason = "Stake mismatch before tap (refreshed node shows '$refreshedText')"
+                )
+            }
+        }
         val focused = platform.findFocusedInput()
         if (focused != null &&
             isFocusMatchingField(focused, fieldTarget.bounds, fieldTarget.bounds, platform.hasImeWindow()) &&
@@ -1471,6 +1653,17 @@ class AutoTouchDriver(
                     usedCachedReadBack = true
                 )
             }
+        } else {
+            // When live read-back is required, fail closed without trusting stale knownLiveField or triggering a full scan.
+            lastVerifiedStake = null
+            return PreTapStakeVerification(
+                verified = false,
+                readBackText = refreshedNode?.primaryText() ?: focused?.primaryText().orEmpty(),
+                readBackValue = null,
+                verifiedAtMs = platform.currentTimeMs(),
+                usedCachedReadBack = false,
+                reason = "Live stake node unavailable before tap (no node refresh or focused match)"
+            )
         }
 
         val liveField = knownLiveField ?: findNodeMatchingBounds(fieldTarget.bounds, preferredBetPanelBounds)
@@ -1575,16 +1768,13 @@ class AutoTouchDriver(
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
                     }
-                    val curFocused = platform.findFocusedInput()
-                    var textNow = curFocused?.primaryText().orEmpty()
-                    var parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
-                    if ((parsed == null || abs(parsed - expectedValue) > tolerance) && fastWait >= 18L) {
-                        val scannedText = findNodeMatchingBounds(fieldBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
-                        if (scannedText.isNotBlank()) {
-                            textNow = scannedText
-                            parsed = AccessibilityController.parseNumericValue(scannedText)
-                        }
+                    val refreshed = platform.refreshNode(fastTargetId, fieldBounds, initialTarget.viewId.takeIf { it.isNotBlank() })
+                    val curFocused = platform.findFocusedInput()?.takeIf {
+                        isFocusMatchingField(it, fieldBounds, fieldBounds, platform.hasImeWindow())
                     }
+                    val textNow = refreshed?.primaryText()?.takeIf { it.isNotBlank() }
+                        ?: curFocused?.primaryText().orEmpty()
+                    val parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
                     if (textNow.isNotBlank()) lastShownText = textNow
                     if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
                         return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = false)
@@ -1596,16 +1786,13 @@ class AutoTouchDriver(
                         if (shouldYield()) {
                             return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
                         }
-                        val curFocused = platform.findFocusedInput()
-                        var textNow = curFocused?.primaryText().orEmpty()
-                        var parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
-                        if ((parsed == null || abs(parsed - expectedValue) > tolerance) && compactWait >= 30L) {
-                            val scannedText = findNodeMatchingBounds(fieldBounds, preferredBetPanelBounds)?.primaryText().orEmpty()
-                            if (scannedText.isNotBlank()) {
-                                textNow = scannedText
-                                parsed = AccessibilityController.parseNumericValue(scannedText)
-                            }
+                        val refreshed = platform.refreshNode(fastTargetId, fieldBounds, initialTarget.viewId.takeIf { it.isNotBlank() })
+                        val curFocused = platform.findFocusedInput()?.takeIf {
+                            isFocusMatchingField(it, fieldBounds, fieldBounds, platform.hasImeWindow())
                         }
+                        val textNow = refreshed?.primaryText()?.takeIf { it.isNotBlank() }
+                            ?: curFocused?.primaryText().orEmpty()
+                        val parsed = if (textNow.isNotBlank()) AccessibilityController.parseNumericValue(textNow) else null
                         if (textNow.isNotBlank()) lastShownText = textNow
                         if (parsed != null && abs(parsed - expectedValue) <= tolerance) {
                             return FieldEntryResult(true, lastShownText, parsed, usedTouchTap = false)

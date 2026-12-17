@@ -73,6 +73,39 @@ enum class BetLifecycleState {
     SETTLED
 }
 
+enum class RoundTransitionStage {
+    IDLE,
+    BET_ACTIVE_AWAITING_RESULT,
+    CASHED_OUT_PLANE_IN_FLIGHT,
+    ROUND_ENDED_AWAITING_BETTING_OPEN,
+    BETTING_OPEN_STAKE_UNVERIFIED,
+    BETTING_OPEN_STAKE_VERIFIED
+}
+
+enum class StrategySignalSourceType {
+    BET_EVERY_ROUND,
+    CUSTOM_MULTIPLIER_PATTERN,
+    CUSTOM_TIME_WAIT,
+    LEGACY_RULE,
+    CONTINUOUS_RECOVERY
+}
+
+data class StrategySignalOwnership(
+    val gameId: String,
+    val sessionGeneration: Long,
+    val roundKey: String,
+    val roundEpochId: Long,
+    val strategyIdentity: String,
+    val strategyName: String,
+    val sourceType: StrategySignalSourceType,
+    val signalCreatedAtMs: Long,
+    val triggerSignature: String,
+    val triggerConditions: String,
+    val sequenceSummary: String,
+    val strategyDbId: Long? = null,
+    val canonicalStrategyId: String? = null
+)
+
 data class ActiveBetRecord(
     val roundSignature: String,
     val stake: Double,
@@ -154,7 +187,8 @@ data class EngineUiState(
     val betLifecycleState: BetLifecycleState = BetLifecycleState.WAITING_FOR_SIGNAL,
     val betLifecycleHistory: List<BetLifecycleState> = emptyList(),
     val recoveryStageState: RecoveryStageState = RecoveryStageState.NO_RECOVERY_REQUIRED,
-    val recoveryStageHistory: List<RecoveryStageState> = emptyList()
+    val recoveryStageHistory: List<RecoveryStageState> = emptyList(),
+    val roundTransitionStage: RoundTransitionStage = RoundTransitionStage.IDLE
 )
 
 /**
@@ -208,6 +242,15 @@ class AutomationEngine(
     private val preEditJobLock = Any()
     private var lockedRoundKey: String? = null
     private var lockedAtMs: Long = 0L
+    @Volatile
+    private var postCashOutFlightActive: Boolean = false
+    @Volatile
+    private var postCashOutRoundEndedConfirmed: Boolean = false
+    @Volatile
+    private var postCashOutRoundEndedAwaitingOpen: Boolean = false
+    private var postCashOutRoundEpochId: Long = 0L
+    private var postCashOutConsecutiveCleanOpenScans: Int = 0
+    private var lastCashedOutRoundSignature: String? = null
     private var sawCancelOrFlightAfterBet: Boolean = false
     private var sawFlightOrCrashAfterBet: Boolean = false
     private var lastBetSequenceStartEventTimeMs: Long = 0L
@@ -257,6 +300,8 @@ class AutomationEngine(
     @Volatile
     private var cancelledPreEditToJoin: kotlinx.coroutines.Job? = null
     @Volatile
+    private var isStarting: Boolean = false
+    @Volatile
     var lastBetExecutionTimings: BetExecutionTimings? = null
         private set
     private var reconnectResumeJob: kotlinx.coroutines.Job? = null
@@ -264,6 +309,7 @@ class AutomationEngine(
 
     private sealed class PostScanAction {
         data object None : PostScanAction()
+        data class FailClosedSafetyStop(val reason: String) : PostScanAction()
         data class ExecuteAutoBet(
             val map: ScreenMap,
             val preferredBetBounds: RectBounds?,
@@ -281,7 +327,8 @@ class AutomationEngine(
             val evaluatedGameId: String,
             val evaluatedRoundEpoch: Long,
             val evaluatedSessionGeneration: Long,
-            val evaluatedScanSequence: Int
+            val evaluatedScanSequence: Int,
+            val evaluatedSignalOwnership: StrategySignalOwnership? = null
         ) : PostScanAction()
         data class RunBackgroundPreEdit(
             val map: ScreenMap,
@@ -450,9 +497,215 @@ class AutomationEngine(
         (activeSessionSnapshot?.recoveryState?.isInRecoveryFlow == true) ||
             _state.value.recoveryState.isInRecoveryFlow
 
+    private fun resolveEffectiveBaseStake(config: StrategyConfig): Double {
+        val rawBase = if (config.autoBalanceBaseStakeEnabled) {
+            val calculated = repository.getCurrentCalculatedBaseStake()?.takeIf { it.isFinite() && it > 0.0 }
+            if (calculated != null) {
+                val minPermitted = config.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                maxOf(calculated, minPermitted)
+            } else {
+                config.baseStake
+            }
+        } else {
+            config.baseStake
+        }
+        return StakeCalculator.clampStake(rawBase, config.minStake, config.maxStake)
+    }
+
+    private fun validateBalanceAndStakeSafety(
+        config: StrategyConfig,
+        proposedStake: Double?,
+        liveBalance: Double?,
+        checkBalance: Boolean
+    ): String? {
+        if (config.minStake < 0.0 || config.maxStake < 0.0 ||
+            (config.minStake > 0.0 && config.maxStake > 0.0 && config.minStake > config.maxStake)
+        ) {
+            return "Invalid stake limits (${config.minStake}..${config.maxStake})"
+        }
+        if (proposedStake == null || !proposedStake.isFinite() || proposedStake <= 0.0) {
+            return "Invalid stake ($proposedStake)"
+        }
+        if (config.autoBalanceBaseStakeEnabled &&
+            config.minPermittedBaseStake.isFinite() &&
+            config.minPermittedBaseStake > 0.0 &&
+            proposedStake < config.minPermittedBaseStake - 0.001
+        ) {
+            return "Stake ${StakeCalculator.formatStake(proposedStake)} is below minimum permitted base stake ${StakeCalculator.formatStake(config.minPermittedBaseStake)}"
+        }
+        if (config.minStake > 0.0 && proposedStake < config.minStake - 0.001) {
+            return "Stake ${StakeCalculator.formatStake(proposedStake)} is below minimum stake ${StakeCalculator.formatStake(config.minStake)}"
+        }
+        if (config.maxStake > 0.0 && proposedStake > config.maxStake + 0.001) {
+            return "Stake ${StakeCalculator.formatStake(proposedStake)} exceeds maximum stake ${StakeCalculator.formatStake(config.maxStake)}"
+        }
+        if (checkBalance) {
+            if (liveBalance == null || !liveBalance.isFinite() || liveBalance <= 0.0) {
+                return "Unreadable or zero live balance"
+            }
+            if (liveBalance + 0.001 < proposedStake) {
+                return "Insufficient live balance (${StakeCalculator.formatStake(liveBalance)}) for stake ${StakeCalculator.formatStake(proposedStake)}"
+            }
+        }
+        return null
+    }
+
+    private suspend fun triggerFailClosedSafetyStop(
+        reason: String,
+        currentJob: kotlinx.coroutines.Job? = null
+    ) {
+        repository.setStoppedInvalidBalanceOrStake(true, reason)
+        isStarting = false
+        cancelActivePreEdit()
+        invalidatePreparedStakeState("Fail-closed safety stop: $reason", bumpSessionGeneration = true)
+        if (reconnectResumeJob !== currentJob) {
+            reconnectResumeJob?.cancel()
+            reconnectResumeJob = null
+        }
+        if (startJob !== currentJob) {
+            startJob?.cancel()
+            startJob = null
+        }
+        scheduler?.stopHeartbeat()
+        invalidateTimedCashOut("Fail-closed safety stop: $reason", markSignatureInvalid = true)
+        sessionIntentionallyStopped = true
+        pausedByAccessibilityInterruption = false
+        reconnectingSyncPending = false
+        if (delayedCrashRescanJob !== currentJob) {
+            delayedCrashRescanJob?.cancel()
+            delayedCrashRescanJob = null
+        }
+        if (transientDomRescanJob !== currentJob) {
+            transientDomRescanJob?.cancel()
+            transientDomRescanJob = null
+        }
+        stopOwnExitAlarmIfRinging()
+        activeSessionSnapshot = activeSessionSnapshot?.copy(
+            sessionActive = false,
+            intentionallyStopped = true,
+            wasAutomationRunning = false,
+            recoveryState = GameRecoveryState.IDLE,
+            recoveryStatusMessage = "Safety stopped: $reason",
+            updatedAtMs = System.currentTimeMillis()
+        )?.also { repository.saveGameSessionSnapshot(it) }
+        _state.update {
+            it.copy(
+                isRunning = false,
+                monitorStatusLabel = "Safety Stopped",
+                statusLine = "Stopped (Safety): $reason",
+                handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
+                handStatusText = "Safety Stop",
+                handAction = BetHandAction.BET,
+                cashOutHandState = FloatingHandState.WAITING,
+                cashOutHandStatusText = if (it.timedAutoCashOutEnabled) "Paused" else "Off",
+                recoveryState = GameRecoveryState.IDLE,
+                recoveryStatusMessage = "Safety stopped: $reason",
+                betLifecycleState = if (activeBet == null && pendingSettlementBets.isEmpty()) BetLifecycleState.WAITING_FOR_SIGNAL else it.betLifecycleState,
+                roundTransitionStage = if (activeBet != null) RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT else RoundTransitionStage.IDLE
+            )
+        }
+        repository.log(LogCategory.ERROR, "Fail-closed safety stop: $reason")
+    }
+
+    private suspend fun evaluateLiveBalanceAndRecalculateIfEligible(
+        map: ScreenMap,
+        config: StrategyConfig,
+        hasActiveRecovery: Boolean
+    ) {
+        if (!map.gameWindowFound) return
+        val liveBalance = map.balance
+        if (liveBalance == null || !liveBalance.isFinite() || liveBalance <= 0.0) {
+            return
+        }
+        repository.saveLastVerifiedGameBalance(liveBalance)
+        repository.setBalanceVerifiedForCurrentSession(true)
+
+        if (!config.autoBalanceBaseStakeEnabled) return
+
+        val existingRef = repository.getLastAcceptedBalanceReference()
+        if (existingRef == null) {
+            repository.saveLastAcceptedBalanceReference(liveBalance)
+            return
+        }
+
+        val growthPct = StakeCalculator.computeGrowthPercentage(liveBalance, existingRef)
+        val dropPct = StakeCalculator.computeDropPercentage(liveBalance, existingRef)
+        val growthReached = growthPct >= config.balanceGrowthRecalcPercentage
+        val dropReached = dropPct >= config.balanceDropRecalcPercentage
+        if (!growthReached && !dropReached) return
+
+        val hasLiveOrPendingBet = activeBet != null || pendingSettlementBets.isNotEmpty() || isBetActionPending
+        if (hasActiveRecovery || hasLiveOrPendingBet) {
+            if (growthReached && !repository.isPendingGrowthRecalc()) {
+                repository.setPendingGrowthRecalc(true)
+                repository.setPendingDropRecalc(false)
+                repository.log(
+                    LogCategory.STRATEGY,
+                    "Balance growth (+${StakeCalculator.formatStake(growthPct)}%) detected during recovery — recalculation deferred until recovery closes",
+                    "balance=${StakeCalculator.formatStake(liveBalance)} ref=${StakeCalculator.formatStake(existingRef)}"
+                )
+            } else if (dropReached && !repository.isPendingDropRecalc()) {
+                repository.setPendingDropRecalc(true)
+                repository.log(
+                    LogCategory.STRATEGY,
+                    "Balance drop (-${StakeCalculator.formatStake(dropPct)}%) detected during recovery — recalculation deferred until recovery closes",
+                    "balance=${StakeCalculator.formatStake(liveBalance)} ref=${StakeCalculator.formatStake(existingRef)}"
+                )
+            }
+            return
+        }
+
+        progressionLock.withLock {
+            val minPermitted = config.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+            val currentBase = resolveEffectiveBaseStake(config)
+            val rawCalculated = StakeCalculator.calculatePercentageBaseStake(liveBalance, config.baseStakePercentage)
+            if (!rawCalculated.isFinite() || rawCalculated <= 0.0) return@withLock
+
+            val nextBase: Double
+            val logMessage: String
+            if (growthReached) {
+                nextBase = StakeCalculator.clampStake(
+                    rawCalculated.coerceAtLeast(minPermitted),
+                    config.minStake,
+                    config.maxStake
+                )
+                logMessage = "Balance grew +${StakeCalculator.formatStake(growthPct)}% -> recalculated base stake ${StakeCalculator.formatStake(nextBase)}"
+            } else {
+                nextBase = StakeCalculator.applyDownwardStakeProtection(
+                    calculatedStake = rawCalculated,
+                    currentBaseStake = currentBase,
+                    minPermittedBaseStake = minPermitted,
+                    gameMinStake = config.minStake,
+                    gameMaxStake = config.maxStake
+                )
+                logMessage = "Balance dropped -${StakeCalculator.formatStake(dropPct)}% -> protected base stake ${StakeCalculator.formatStake(nextBase)} (from ${StakeCalculator.formatStake(currentBase)})"
+            }
+
+            repository.saveCurrentCalculatedBaseStake(nextBase)
+            repository.saveLastAcceptedBalanceReference(liveBalance)
+            repository.setPendingGrowthRecalc(false)
+            repository.setPendingDropRecalc(false)
+            val savedAuth = repository.saveAuthoritativeProgression(nextBase, 0, 0.0)
+            authoritativeProgressionVersion = savedAuth.version
+            invalidatePreparedStakeState("Balance-based base stake recalculated")
+            repository.log(
+                LogCategory.STAKE,
+                logMessage,
+                "balance=${StakeCalculator.formatStake(liveBalance)} ref=${StakeCalculator.formatStake(existingRef)} pct=${config.baseStakePercentage}%"
+            )
+            _state.update {
+                it.copy(
+                    currentStake = nextBase,
+                    consecutiveLosses = 0,
+                    recoveryDeficit = 0.0
+                )
+            }
+        }
+    }
+
     suspend fun getAuthoritativeRecoveryState(config: StrategyConfig? = null): AuthoritativeRecoveryState {
         val cfg = config ?: repository.getConfig()
-        val clampedBase = StakeCalculator.clampStake(cfg.baseStake, cfg.minStake, cfg.maxStake)
+        val clampedBase = resolveEffectiveBaseStake(cfg)
         val auth = repository.getAuthoritativeProgression(clampedBase)
         return StakeCalculator.resolveAuthoritativeRecovery(
             config = cfg,
@@ -573,7 +826,7 @@ class AutomationEngine(
             repository.ensureInitialized()
             progressionLock.withLock {
                 val config = repository.getConfig()
-                val clampedBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+                val clampedBase = resolveEffectiveBaseStake(config)
                 val handAutoBet = repository.isHandAutoBetEnabled()
                 val hasTarget = (calibratedBetBounds ?: calibratedHandBounds) != null
                 val hasCashOutTarget = (calibratedCashOutBounds ?: calibratedCashOutHandBounds) != null
@@ -842,7 +1095,7 @@ class AutomationEngine(
             progressionLock.withLock {
                 val config = repository.getConfig()
                 val safeTarget = config.cashOutTarget.coerceAtLeast(1.01)
-                val clampedBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+                val clampedBase = resolveEffectiveBaseStake(config)
                 val auth = repository.getAuthoritativeProgression(clampedBase)
                 val curState = _state.value
                 val snap = activeSessionSnapshot
@@ -900,7 +1153,7 @@ class AutomationEngine(
                         currentStake = updatedStake,
                         consecutiveLosses = updatedLosses,
                         recoveryDeficit = updatedDeficit,
-                        baseStake = config.baseStake,
+                        baseStake = clampedBase,
                         afterLossMode = config.afterLoss,
                         addAmount = config.addAmount,
                         stopAfterLosses = config.stopAfterLosses,
@@ -936,7 +1189,7 @@ class AutomationEngine(
         initJob?.join()
         return progressionLock.withLock {
             val config = repository.getConfig()
-            val base = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+            val base = resolveEffectiveBaseStake(config)
             if (activeBet == null && pendingSettlementBets.isEmpty() && !isBetActionPending) {
                 val saved = repository.saveAuthoritativeProgression(base, 0, 0.0)
                 authoritativeProgressionVersion = saved.version
@@ -1019,13 +1272,19 @@ class AutomationEngine(
         )
         _state.update { it.copy(serviceConnected = true) }
         reconnectResumeJob?.cancel()
-        if (!_state.value.isRunning) {
+        if (!_state.value.isRunning && !isStarting) {
             reconnectResumeJob = scope.launch {
                 initJob?.join()
+                if (repository.isStoppedInvalidBalanceOrStake()) {
+                    val reason = repository.getStoppedInvalidBalanceReason() ?: "invalid balance or stake"
+                    repository.log(LogCategory.ERROR, "Auto-resume blocked: fail-closed safety stop active ($reason)")
+                    return@launch
+                }
                 val snap = activeSessionSnapshot
                 val canResume = !sessionIntentionallyStopped &&
                     this@AutomationEngine.scheduler != null &&
                     !_state.value.isRunning &&
+                    !isStarting &&
                     (pausedByAccessibilityInterruption ||
                         (snap != null && snap.sessionActive && !snap.intentionallyStopped && snap.wasAutomationRunning))
                 if (canResume) {
@@ -1033,6 +1292,17 @@ class AutomationEngine(
                     start(fromReconnect = true)
                 }
             }
+        }
+    }
+
+    fun onAccessibilityInterrupt(reason: String = "accessibility onInterrupt") {
+        invalidatePreparedStakeState("Accessibility interrupt callback: $reason", bumpSessionGeneration = false)
+        scope.launch {
+            repository.log(
+                LogCategory.DETECTION,
+                "Accessibility interrupt notification received — preserving active monitoring",
+                reason
+            )
         }
     }
 
@@ -1139,8 +1409,24 @@ class AutomationEngine(
             _state.update { it.copy(statusLine = "Error: Accessibility service not connected") }
             return
         }
-        if (_state.value.isRunning) return
+        if (_state.value.isRunning || isStarting) return
+        if (fromReconnect && repository.isStoppedInvalidBalanceOrStake()) {
+            val stopReason = repository.getStoppedInvalidBalanceReason() ?: "invalid balance or stake"
+            _state.update {
+                it.copy(
+                    isRunning = false,
+                    monitorStatusLabel = "Safety Stopped",
+                    statusLine = "Stopped (Safety): $stopReason"
+                )
+            }
+            scope.launch {
+                repository.log(LogCategory.ERROR, "Reconnect resume blocked by fail-closed safety stop: $stopReason")
+            }
+            return
+        }
+        isStarting = true
         if (!fromReconnect) {
+            repository.setStoppedInvalidBalanceOrStake(false, null)
             reconnectResumeJob?.cancel()
             reconnectResumeJob = null
         }
@@ -1152,229 +1438,247 @@ class AutomationEngine(
         reconnectingSyncPending = fromReconnect
         exitAlarmTriggeredForDeparture = false
         stopOwnExitAlarmIfRinging()
-
-        _state.update {
-            it.copy(
-                isRunning = true,
-                monitorStatusLabel = if (fromReconnect) "Syncing reconnected session" else "Capturing baseline",
-                statusLine = if (fromReconnect) "Reconnecting — syncing game state..." else "Looking at the game...",
-                handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
-                handStatusText = "Scanning",
-                cashOutHandState = FloatingHandState.WAITING,
-                cashOutHandStatusText = if (it.timedAutoCashOutEnabled) "Scanning" else "Off",
-                cashOutHandStage = CashOutHandStage.WAITING_FOR_CONFIRMED_BET
-            )
-        }
         lastRoundCashOutStageOverride = null
 
         startJob?.cancel()
         startJob = scope.launch {
-            initJob?.join()
-            val prevSnapForClear = activeSessionSnapshot ?: repository.getGameSessionSnapshot()
-            val resumingFromAccidentalExit = wasPausedByInterruption || (
-                prevSnapForClear != null &&
-                    prevSnapForClear.sessionActive &&
-                    !prevSnapForClear.intentionallyStopped &&
-                    prevSnapForClear.recoveryState == GameRecoveryState.GAME_MISSING
-                )
-            val shouldClearPreviousSession = !fromReconnect &&
-                !resumingFromAccidentalExit &&
-                activeBet == null &&
-                pendingSettlementBets.isEmpty()
+            try {
+                initJob?.join()
+                val prevSnapForClear = activeSessionSnapshot ?: repository.getGameSessionSnapshot()
+                val resumingFromAccidentalExit = wasPausedByInterruption || (
+                    prevSnapForClear != null &&
+                        prevSnapForClear.sessionActive &&
+                        !prevSnapForClear.intentionallyStopped &&
+                        prevSnapForClear.recoveryState == GameRecoveryState.GAME_MISSING
+                    )
+                val shouldClearPreviousSession = !fromReconnect &&
+                    !resumingFromAccidentalExit &&
+                    activeBet == null &&
+                    pendingSettlementBets.isEmpty()
 
-            if (shouldClearPreviousSession) {
-                repository.clearRecordedGameData()
-                liveRecordedMultipliers.clear()
-                consumedPatternSignatures.clear()
-                settledBetSignatures.clear()
-                outcomeAppliedSignatures.clear()
-                roundBetAcceptedSignatures.clear()
-                initialHistoricalCrashKeys.clear()
-                sessionObservedCrashKeys.clear()
-                latestSettledBetEpoch = 0L
-                crashTracker.resetSession()
-                lastActiveObservedGameId = null
+                var startConfig = StrategyConfig()
+                var savedStake = startConfig.baseStake
+                var savedLosses = 0
+                var savedDeficit = 0.0
+                var startAuth = repository.getAuthoritativeProgression(startConfig.baseStake)
+
+                scanMutex.withLock {
+                    if (shouldClearPreviousSession) {
+                        repository.clearRecordedGameData()
+                        liveRecordedMultipliers.clear()
+                        consumedPatternSignatures.clear()
+                        settledBetSignatures.clear()
+                        outcomeAppliedSignatures.clear()
+                        roundBetAcceptedSignatures.clear()
+                        initialHistoricalCrashKeys.clear()
+                        sessionObservedCrashKeys.clear()
+                        latestSettledBetEpoch = 0L
+                        crashTracker.resetSession()
+                        clearPostCashOutRoundLock()
+                        lastActiveObservedGameId = null
+                        _state.update {
+                            it.copy(
+                                monitoredCrashCount = 0,
+                                recordedMultipliers = emptyList()
+                            )
+                        }
+                    }
+
+                    progressionLock.withLock {
+                        startConfig = repository.getConfig()
+                        val effectiveBase = resolveEffectiveBaseStake(startConfig)
+                        var auth = repository.getAuthoritativeProgression(effectiveBase)
+                        val rawLosses = auth.consecutiveLosses
+                        val rawDeficit = auth.recoveryDeficit
+                        val validRecovery = (rawLosses > 0 || rawDeficit > 0.01) &&
+                            startConfig.afterLoss != AfterLossMode.KEEP
+                        savedLosses = if (validRecovery) rawLosses else 0
+                        savedDeficit = if (validRecovery) rawDeficit else 0.0
+                        savedStake = if (validRecovery) {
+                            StakeCalculator.clampStake(
+                                auth.currentStake.coerceAtLeast(effectiveBase),
+                                startConfig.minStake,
+                                startConfig.maxStake
+                            )
+                        } else {
+                            effectiveBase
+                        }
+                        if (auth.version == 0L || kotlin.math.abs(savedStake - auth.currentStake) > 0.001 || savedLosses != rawLosses || kotlin.math.abs(savedDeficit - rawDeficit) > 0.001) {
+                            auth = repository.saveAuthoritativeProgression(savedStake, savedLosses, savedDeficit)
+                        }
+                        authoritativeProgressionVersion = maxOf(authoritativeProgressionVersion, auth.version)
+                        startAuth = auth
+                        if (validRecovery && startConfig.continuousRecoveryPinkAbove10x) {
+                            val savedOwner = repository.getSavedContinuousRecoveryOwner()
+                            val resolvedOwner = com.example.data.model.ContinuousRecoveryStrategyId.fromId(savedOwner?.first)
+                            if (resolvedOwner != null) {
+                                activeContinuousRecoveryOwner = resolvedOwner
+                                activeContinuousRecoveryRuleDbId = savedOwner?.second
+                                activeContinuousRecoveryName = savedOwner?.third ?: resolvedOwner.displayName
+                            } else {
+                                clearContinuousRecoveryOwner()
+                            }
+                        } else {
+                            clearContinuousRecoveryOwner()
+                        }
+                    }
+
+                    initialHistoricalCrashKeys.clear()
+                    initialHistoricalCrashKeys.addAll(repository.getCrashRecords().map { it.dedupKey })
+                    if (shouldClearPreviousSession) {
+                        sessionObservedCrashKeys.clear()
+                        crashTracker.resetSession()
+                    }
+                    if (activeBet == null) {
+                        lockedRoundKey = null
+                        lockedAtMs = 0L
+                        sawCancelOrFlightAfterBet = false
+                        sawFlightOrCrashAfterBet = false
+                        lastBetSequenceStartEventTimeMs = 0L
+                        lastBetTapRoundKey = null
+                        lastBetTapAtEventMs = 0L
+                        preTapRetryRoundKey = null
+                        preTapRetryCount = 0
+                    }
+                }
+
+                val startSafetyError = validateBalanceAndStakeSafety(
+                    config = startConfig,
+                    proposedStake = savedStake,
+                    liveBalance = null,
+                    checkBalance = false
+                )
+                if (startSafetyError != null) {
+                    triggerFailClosedSafetyStop(startSafetyError, coroutineContext[kotlinx.coroutines.Job])
+                    return@launch
+                }
+
+                val startResolvedRecovery = StakeCalculator.resolveAuthoritativeRecovery(
+                    config = startConfig,
+                    progression = startAuth,
+                    hasContinuousRecoveryOwner = activeContinuousRecoveryOwner != null
+                )
+                val startRecoveryStage = when {
+                    activeBet != null && startResolvedRecovery.isRecoveryActive -> RecoveryStageState.BET_PLACED_WITH_RECOVERY_STAKE
+                    pendingSettlementBets.isNotEmpty() && startResolvedRecovery.isRecoveryActive -> RecoveryStageState.OUTCOME_PENDING_VERIFICATION
+                    else -> startResolvedRecovery.stage
+                }
+                val config = startConfig
+                if (checkDailyLimitsAndStopIfReached(config)) {
+                    return@launch
+                }
+
+                val effectiveStartBase = resolveEffectiveBaseStake(config)
+                val prevSession = activeSessionSnapshot ?: repository.getGameSessionSnapshot()
+                val carryForwardSession = if (prevSession != null && prevSession.sessionActive && !prevSession.intentionallyStopped && prevSession.hasIdentifiedGameAndPlatform) {
+                    prevSession.copy(
+                        wasAutomationRunning = true,
+                        intentionallyStopped = false,
+                        currentStake = savedStake,
+                        consecutiveLosses = savedLosses,
+                        recoveryDeficit = savedDeficit,
+                        baseStake = effectiveStartBase,
+                        afterLossMode = config.afterLoss,
+                        addAmount = config.addAmount,
+                        stopAfterLosses = config.stopAfterLosses,
+                        targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01),
+                        autoCashOutEnabled = config.gameAutoCashOutEnabled,
+                        autoCashOutTarget = config.gameAutoCashOutTarget,
+                        recoveryState = if (fromReconnect) GameRecoveryState.RECOVERY_PENDING else prevSession.recoveryState,
+                        updatedAtMs = engineStartedAtMs
+                    )
+                } else {
+                    GameSessionSnapshot(
+                        sessionActive = true,
+                        intentionallyStopped = false,
+                        wasAutomationRunning = true,
+                        handAutoBetEnabled = _state.value.handAutoBetEnabled,
+                        bettingMode = config.bettingMode,
+                        baseStake = effectiveStartBase,
+                        currentStake = savedStake,
+                        consecutiveLosses = savedLosses,
+                        recoveryDeficit = savedDeficit,
+                        afterLossMode = config.afterLoss,
+                        addAmount = config.addAmount,
+                        stopAfterLosses = config.stopAfterLosses,
+                        targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01),
+                        autoCashOutEnabled = config.gameAutoCashOutEnabled,
+                        autoCashOutTarget = config.gameAutoCashOutTarget,
+                        recoveryState = if (fromReconnect) GameRecoveryState.RECOVERY_PENDING else GameRecoveryState.IDLE,
+                        updatedAtMs = engineStartedAtMs
+                    )
+                }
+                activeSessionSnapshot = carryForwardSession
+                repository.saveGameSessionSnapshot(carryForwardSession)
+
+                val restoredLifecycle = when {
+                    activeBet != null -> BetLifecycleState.WAITING_FOR_RESULT
+                    pendingSettlementBets.any { it.isTapUncertain && it.roundEpochId >= roundEpochCounter } -> BetLifecycleState.BET_DISPATCHED
+                    else -> BetLifecycleState.WAITING_FOR_SIGNAL
+                }
                 _state.update {
                     it.copy(
-                        monitoredCrashCount = 0,
-                        recordedMultipliers = emptyList()
+                        isRunning = true,
+                        currentStake = savedStake,
+                        consecutiveLosses = savedLosses,
+                        recoveryDeficit = savedDeficit,
+                        monitoredCrashCount = if (shouldClearPreviousSession) 0 else it.monitoredCrashCount,
+                        monitorStatusLabel = if (fromReconnect) "Syncing reconnected session" else "Capturing baseline",
+                        statusLine = if (fromReconnect) "Reconnecting — syncing game state..." else "Looking at the game...",
+                        handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
+                        handStatusText = if (activeBet != null) "Locked" else "Scanning",
+                        handAction = BetHandAction.BET,
+                        cashOutHandState = FloatingHandState.WAITING,
+                        cashOutHandStatusText = if (config.timedAutoCashOutEnabled) "Scanning" else "Off",
+                        recoveryState = carryForwardSession.recoveryState,
+                        timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
+                        timedAutoCashOutSeconds = config.timedAutoCashOutSeconds,
+                        continuousRecoveryEnabled = config.continuousRecoveryPinkAbove10x,
+                        isContinuousRecoveryActive = activeContinuousRecoveryOwner != null,
+                        continuousRecoveryStrategyId = activeContinuousRecoveryOwner,
+                        continuousRecoveryStrategyName = activeContinuousRecoveryName,
+                        betLifecycleState = restoredLifecycle,
+                        recoveryStageState = startRecoveryStage,
+                        roundTransitionStage = if (activeBet != null) {
+                            RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT
+                        } else {
+                            RoundTransitionStage.IDLE
+                        }
                     )
                 }
-            }
+                isStarting = false
+                repository.log(
+                    LogCategory.DETECTION,
+                    if (fromReconnect) "BetManager reconnected & resumed" else "BetManager monitoring started",
+                    "Current stake ${StakeCalculator.formatStake(savedStake)}"
+                )
 
-            var startConfig = StrategyConfig()
-            var savedStake = startConfig.baseStake
-            var savedLosses = 0
-            var savedDeficit = 0.0
-            var startAuth = repository.getAuthoritativeProgression(startConfig.baseStake)
-            progressionLock.withLock {
-                startConfig = repository.getConfig()
-                val clampedBase = StakeCalculator.clampStake(startConfig.baseStake, startConfig.minStake, startConfig.maxStake)
-                var auth = repository.getAuthoritativeProgression(clampedBase)
-                val rawLosses = auth.consecutiveLosses
-                val rawDeficit = auth.recoveryDeficit
-                val validRecovery = (rawLosses > 0 || rawDeficit > 0.01) &&
-                    startConfig.afterLoss != AfterLossMode.KEEP
-                savedLosses = if (validRecovery) rawLosses else 0
-                savedDeficit = if (validRecovery) rawDeficit else 0.0
-                savedStake = if (validRecovery) {
-                    StakeCalculator.clampStake(
-                        auth.currentStake.coerceAtLeast(clampedBase),
-                        startConfig.minStake,
-                        startConfig.maxStake
+                // S1 full scan on start (captures initial ribbon baseline without importing old crashes or betting immediately on reconnect)
+                val targetPanel = calibratedBetBounds ?: calibratedHandBounds
+                val firstMap = currentScheduler.runScan(
+                    reason = ScanReason.START_S1,
+                    preferredBetPanelBounds = targetPanel,
+                    preferredCashOutPanelBounds = activeCashOutScanBounds(config.timedAutoCashOutEnabled)
+                )
+                processScreenMap(firstMap, allowAutoBet = !fromReconnect)
+
+                if (_state.value.isRunning && !isTestCoroutineScope()) {
+                    currentScheduler.startHeartbeat(
+                        scope = scope,
+                        intervalMs = minOf(config.scanHeartbeatMs, 1000L),
+                        preferredBetPanelBoundsProvider = { calibratedBetBounds ?: calibratedHandBounds },
+                        preferredCashOutPanelBoundsProvider = { activeCashOutScanBounds() },
+                        activeRecoveryProvider = { hasActiveRecoveryFlow() },
+                        missingGameProvider = {
+                            activeSessionSnapshot?.recoveryState == GameRecoveryState.GAME_MISSING && !isBetActionPending
+                        },
+                        onHeartbeatScan = { map ->
+                            processScreenMap(map, allowAutoBet = true)
+                        }
                     )
-                } else {
-                    clampedBase
                 }
-                if (auth.version == 0L || kotlin.math.abs(savedStake - auth.currentStake) > 0.001 || savedLosses != rawLosses || kotlin.math.abs(savedDeficit - rawDeficit) > 0.001) {
-                    auth = repository.saveAuthoritativeProgression(savedStake, savedLosses, savedDeficit)
-                }
-                authoritativeProgressionVersion = maxOf(authoritativeProgressionVersion, auth.version)
-                startAuth = auth
-                if (validRecovery && startConfig.continuousRecoveryPinkAbove10x) {
-                    val savedOwner = repository.getSavedContinuousRecoveryOwner()
-                    val resolvedOwner = com.example.data.model.ContinuousRecoveryStrategyId.fromId(savedOwner?.first)
-                    if (resolvedOwner != null) {
-                        activeContinuousRecoveryOwner = resolvedOwner
-                        activeContinuousRecoveryRuleDbId = savedOwner?.second
-                        activeContinuousRecoveryName = savedOwner?.third ?: resolvedOwner.displayName
-                    } else {
-                        clearContinuousRecoveryOwner()
-                    }
-                } else {
-                    clearContinuousRecoveryOwner()
-                }
-            }
-            val startResolvedRecovery = StakeCalculator.resolveAuthoritativeRecovery(
-                config = startConfig,
-                progression = startAuth,
-                hasContinuousRecoveryOwner = activeContinuousRecoveryOwner != null
-            )
-            val startRecoveryStage = when {
-                activeBet != null && startResolvedRecovery.isRecoveryActive -> RecoveryStageState.BET_PLACED_WITH_RECOVERY_STAKE
-                pendingSettlementBets.isNotEmpty() && startResolvedRecovery.isRecoveryActive -> RecoveryStageState.OUTCOME_PENDING_VERIFICATION
-                else -> startResolvedRecovery.stage
-            }
-            val config = startConfig
-            if (checkDailyLimitsAndStopIfReached(config)) {
-                return@launch
-            }
-            initialHistoricalCrashKeys.clear()
-            initialHistoricalCrashKeys.addAll(repository.getCrashRecords().map { it.dedupKey })
-            if (shouldClearPreviousSession) {
-                sessionObservedCrashKeys.clear()
-                crashTracker.resetSession()
-            }
-            if (activeBet == null) {
-                lockedRoundKey = null
-                lockedAtMs = 0L
-                sawCancelOrFlightAfterBet = false
-                sawFlightOrCrashAfterBet = false
-                lastBetSequenceStartEventTimeMs = 0L
-                lastBetTapRoundKey = null
-                lastBetTapAtEventMs = 0L
-                preTapRetryRoundKey = null
-                preTapRetryCount = 0
-            }
-
-            val prevSession = activeSessionSnapshot ?: repository.getGameSessionSnapshot()
-            val carryForwardSession = if (prevSession != null && prevSession.sessionActive && !prevSession.intentionallyStopped && prevSession.hasIdentifiedGameAndPlatform) {
-                prevSession.copy(
-                    wasAutomationRunning = true,
-                    intentionallyStopped = false,
-                    currentStake = savedStake,
-                    consecutiveLosses = savedLosses,
-                    recoveryDeficit = savedDeficit,
-                    baseStake = config.baseStake,
-                    afterLossMode = config.afterLoss,
-                    addAmount = config.addAmount,
-                    stopAfterLosses = config.stopAfterLosses,
-                    targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01),
-                    autoCashOutEnabled = config.gameAutoCashOutEnabled,
-                    autoCashOutTarget = config.gameAutoCashOutTarget,
-                    recoveryState = if (fromReconnect) GameRecoveryState.RECOVERY_PENDING else prevSession.recoveryState,
-                    updatedAtMs = engineStartedAtMs
-                )
-            } else {
-                GameSessionSnapshot(
-                    sessionActive = true,
-                    intentionallyStopped = false,
-                    wasAutomationRunning = true,
-                    handAutoBetEnabled = _state.value.handAutoBetEnabled,
-                    bettingMode = config.bettingMode,
-                    baseStake = config.baseStake,
-                    currentStake = savedStake,
-                    consecutiveLosses = savedLosses,
-                    recoveryDeficit = savedDeficit,
-                    afterLossMode = config.afterLoss,
-                    addAmount = config.addAmount,
-                    stopAfterLosses = config.stopAfterLosses,
-                    targetMultiplier = config.cashOutTarget.coerceAtLeast(1.01),
-                    autoCashOutEnabled = config.gameAutoCashOutEnabled,
-                    autoCashOutTarget = config.gameAutoCashOutTarget,
-                    recoveryState = if (fromReconnect) GameRecoveryState.RECOVERY_PENDING else GameRecoveryState.IDLE,
-                    updatedAtMs = engineStartedAtMs
-                )
-            }
-            activeSessionSnapshot = carryForwardSession
-            repository.saveGameSessionSnapshot(carryForwardSession)
-
-            val restoredLifecycle = when {
-                activeBet != null -> BetLifecycleState.WAITING_FOR_RESULT
-                pendingSettlementBets.any { it.isTapUncertain && it.roundEpochId >= roundEpochCounter } -> BetLifecycleState.BET_DISPATCHED
-                else -> BetLifecycleState.WAITING_FOR_SIGNAL
-            }
-            _state.update {
-                it.copy(
-                    isRunning = true,
-                    currentStake = savedStake,
-                    consecutiveLosses = savedLosses,
-                    recoveryDeficit = savedDeficit,
-                    monitoredCrashCount = if (shouldClearPreviousSession) 0 else it.monitoredCrashCount,
-                    monitorStatusLabel = if (fromReconnect) "Syncing reconnected session" else "Capturing baseline",
-                    statusLine = if (fromReconnect) "Reconnecting — syncing game state..." else "Looking at the game...",
-                    handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
-                    handStatusText = if (activeBet != null) "Locked" else "Scanning",
-                    handAction = BetHandAction.BET,
-                    cashOutHandState = FloatingHandState.WAITING,
-                    cashOutHandStatusText = if (config.timedAutoCashOutEnabled) "Scanning" else "Off",
-                    recoveryState = carryForwardSession.recoveryState,
-                    timedAutoCashOutEnabled = config.timedAutoCashOutEnabled,
-                    timedAutoCashOutSeconds = config.timedAutoCashOutSeconds,
-                    continuousRecoveryEnabled = config.continuousRecoveryPinkAbove10x,
-                    isContinuousRecoveryActive = activeContinuousRecoveryOwner != null,
-                    continuousRecoveryStrategyId = activeContinuousRecoveryOwner,
-                    continuousRecoveryStrategyName = activeContinuousRecoveryName,
-                    betLifecycleState = restoredLifecycle,
-                    recoveryStageState = startRecoveryStage
-                )
-            }
-            repository.log(
-                LogCategory.DETECTION,
-                if (fromReconnect) "BetManager reconnected & resumed" else "BetManager monitoring started",
-                "Current stake ${StakeCalculator.formatStake(savedStake)}"
-            )
-
-            // S1 full scan on start (captures initial ribbon baseline without importing old crashes or betting immediately on reconnect)
-            val targetPanel = calibratedBetBounds ?: calibratedHandBounds
-            val firstMap = currentScheduler.runScan(
-                reason = ScanReason.START_S1,
-                preferredBetPanelBounds = targetPanel,
-                preferredCashOutPanelBounds = activeCashOutScanBounds(config.timedAutoCashOutEnabled)
-            )
-            processScreenMap(firstMap, allowAutoBet = !fromReconnect)
-
-            if (_state.value.isRunning && !isTestCoroutineScope()) {
-                currentScheduler.startHeartbeat(
-                    scope = scope,
-                    intervalMs = minOf(config.scanHeartbeatMs, 1000L),
-                    preferredBetPanelBoundsProvider = { calibratedBetBounds ?: calibratedHandBounds },
-                    preferredCashOutPanelBoundsProvider = { activeCashOutScanBounds() },
-                    activeRecoveryProvider = { hasActiveRecoveryFlow() },
-                    onHeartbeatScan = { map ->
-                        processScreenMap(map, allowAutoBet = true)
-                    }
-                )
+            } finally {
+                isStarting = false
             }
         }
     }
@@ -1394,6 +1698,7 @@ class AutomationEngine(
     }
 
     fun stop(reason: String = "paused by user") {
+        isStarting = false
         cancelActivePreEdit()
         invalidatePreparedStakeState("Engine stopped: $reason", bumpSessionGeneration = true)
         reconnectResumeJob?.cancel()
@@ -1405,6 +1710,7 @@ class AutomationEngine(
         sessionIntentionallyStopped = true
         pausedByAccessibilityInterruption = false
         reconnectingSyncPending = false
+        clearPostCashOutRoundLock()
         lastLoggedRecoveryKey = null
         lastForensicScreenConditionKey = null
         lastBetSequenceStartEventTimeMs = 0L
@@ -1442,7 +1748,8 @@ class AutomationEngine(
                 cashOutHandStatusText = if (it.timedAutoCashOutEnabled) "Paused" else "Off",
                 recoveryState = GameRecoveryState.IDLE,
                 recoveryStatusMessage = null,
-                betLifecycleState = if (activeBet == null && pendingSettlementBets.isEmpty()) BetLifecycleState.WAITING_FOR_SIGNAL else it.betLifecycleState
+                betLifecycleState = if (activeBet == null && pendingSettlementBets.isEmpty()) BetLifecycleState.WAITING_FOR_SIGNAL else it.betLifecycleState,
+                roundTransitionStage = if (activeBet != null) RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT else RoundTransitionStage.IDLE
             )
         }
         scope.launch {
@@ -1464,6 +1771,7 @@ class AutomationEngine(
         sessionIntentionallyStopped = true
         pausedByAccessibilityInterruption = false
         reconnectingSyncPending = false
+        clearPostCashOutRoundLock()
         lastActiveObservedGameId = null
         lastLoggedRecoveryKey = null
         lastForensicScreenConditionKey = null
@@ -1524,7 +1832,8 @@ class AutomationEngine(
                 continuousRecoveryStrategyName = null,
                 betLifecycleState = BetLifecycleState.WAITING_FOR_SIGNAL,
                 betLifecycleHistory = emptyList(),
-                recoveryStageState = RecoveryStageState.NO_RECOVERY_REQUIRED
+                recoveryStageState = RecoveryStageState.NO_RECOVERY_REQUIRED,
+                roundTransitionStage = RoundTransitionStage.IDLE
             )
         }
     }
@@ -1598,11 +1907,12 @@ class AutomationEngine(
                 runCatching { AlarmAudioController.stopAlarm() }
                 repository.clearSessionData()
                 val cfg = repository.getConfig()
+                val effectiveBase = resolveEffectiveBaseStake(cfg)
                 val connected = _state.value.serviceConnected
                 _state.value = EngineUiState(
                     serviceConnected = connected,
                     statusLine = "Stopped: press Start to watch the game",
-                    currentStake = cfg.baseStake,
+                    currentStake = effectiveBase,
                     afterLossMode = cfg.afterLoss,
                     targetMultiplier = cfg.cashOutTarget.coerceAtLeast(1.01),
                     timedAutoCashOutEnabled = cfg.timedAutoCashOutEnabled,
@@ -1615,6 +1925,157 @@ class AutomationEngine(
         }
     }
 
+    suspend fun clearHistory(): Boolean {
+        initJob?.join()
+        if (hasActiveBetLock() || isBetExecutionQueuedOrRunning) {
+            repository.log(LogCategory.SKIP, "Clear History blocked: active or pending bet present")
+            return false
+        }
+        return sequenceMutex.withLock {
+            scanMutex.withLock {
+                progressionLock.withLock {
+                    if (activeBet != null || pendingSettlementBets.isNotEmpty() || isBetActionPending || isBetExecutionQueuedOrRunning) {
+                        repository.log(LogCategory.SKIP, "Clear History blocked: active or pending bet present")
+                        return@withLock false
+                    }
+                    repository.clearHistoryData()
+                    liveRecordedMultipliers.clear()
+                    consumedPatternSignatures.clear()
+                    initialHistoricalCrashKeys.clear()
+                    sessionObservedCrashKeys.clear()
+                    liveMultiplierSequenceCounter = 0L
+                    lastPersistedCrashTsMs = 0L
+                    crashTracker.resetSession()
+                    _state.update {
+                        it.copy(
+                            monitoredCrashCount = 0,
+                            recordedMultipliers = emptyList(),
+                            latestCrashMultiplier = null,
+                            lastRoundId = null,
+                            patternProgress = PatternProgress(),
+                            patternSignalStage = PatternSignalStage.NONE,
+                            isPatternMatched = false,
+                            activeStrategyName = null,
+                            statusLine = if (it.isRunning) it.statusLine else "History cleared"
+                        )
+                    }
+                    repository.log(
+                        LogCategory.STRATEGY,
+                        "History cleared cleanly (today's profit, strategies, and progression preserved)"
+                    )
+                    true
+                }
+            }
+        }
+    }
+
+    suspend fun restartSession(): Boolean {
+        initJob?.join()
+        if (hasActiveBetLock() || isBetExecutionQueuedOrRunning) {
+            repository.log(LogCategory.SKIP, "Restart Session blocked: active or pending bet present")
+            return false
+        }
+        stop("session restarted")
+        return sequenceMutex.withLock {
+            scanMutex.withLock {
+                progressionLock.withLock {
+                    if (activeBet != null || pendingSettlementBets.isNotEmpty() || isBetActionPending || isBetExecutionQueuedOrRunning) {
+                        repository.log(LogCategory.SKIP, "Restart Session blocked: active or pending bet present")
+                        return@withLock false
+                    }
+                    cancelActivePreEdit()
+                    invalidatePreparedStakeState("Session restarted", bumpSessionGeneration = true)
+                    repository.clearHistoryData()
+                    repository.clearGameSessionSnapshot()
+                    repository.clearConsumedTriggerSignatures()
+                    clearContinuousRecoveryOwner()
+                    resetTimedCashOutState()
+                    clearPostCashOutRoundLock()
+                    liveRecordedMultipliers.clear()
+                    consumedPatternSignatures.clear()
+                    settledBetSignatures.clear()
+                    outcomeAppliedSignatures.clear()
+                    roundBetAcceptedSignatures.clear()
+                    initialHistoricalCrashKeys.clear()
+                    sessionObservedCrashKeys.clear()
+                    crashTracker.resetSession()
+                    activeSessionSnapshot = null
+                    lockedRoundKey = null
+                    lockedAtMs = 0L
+                    sawCancelOrFlightAfterBet = false
+                    sawFlightOrCrashAfterBet = false
+                    lastBetSequenceStartEventTimeMs = 0L
+                    lastBetTapRoundKey = null
+                    lastBetTapAtEventMs = 0L
+                    lastPersistedCrashTsMs = 0L
+                    preTapRetryRoundKey = null
+                    preTapRetryCount = 0
+                    previousPhase = GamePhase.UNKNOWN
+                    lastNonFlightLiveMultiplier = null
+                    roundCounter = 0L
+                    roundEpochCounter = 0L
+                    lastCompletedRoundEpochId = 0L
+                    latestConfirmedBetEpoch = 0L
+                    latestSettledBetEpoch = 0L
+                    liveMultiplierSequenceCounter = 0L
+                    sessionIntentionallyStopped = false
+                    pausedByAccessibilityInterruption = false
+                    reconnectingSyncPending = false
+                    lastActiveObservedGameId = null
+                    lastLoggedRecoveryKey = null
+                    lastForensicScreenConditionKey = null
+                    lastUnverifiedLogSignature = null
+                    noBetCounter = 0L
+                    lastNoBetRecordedRoundKey = null
+                    exitAlarmTriggeredForDeparture = false
+                    activeExitAlarmTitle = null
+                    runCatching { patternAlertManager?.clearNotifications() }
+                    runCatching { AlarmAudioController.stopAlarm(resolvedExitAlarmContext()) }
+
+                    val cfg = repository.getConfig()
+                    val initialBase = if (cfg.autoBalanceBaseStakeEnabled) {
+                        val calc = StakeCalculator.calculatePercentageBaseStake(cfg.startingBalance, cfg.baseStakePercentage)
+                        val minPermitted = cfg.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                        StakeCalculator.clampStake(calc.coerceAtLeast(minPermitted), cfg.minStake, cfg.maxStake)
+                    } else {
+                        StakeCalculator.clampStake(cfg.baseStake, cfg.minStake, cfg.maxStake)
+                    }
+                    val savedAuth = repository.saveAuthoritativeProgression(initialBase, 0, 0.0)
+                    authoritativeProgressionVersion = savedAuth.version
+                    repository.saveCurrentCalculatedBaseStake(initialBase)
+                    repository.resetTrackedSessionBalanceToStarting(cfg.startingBalance)
+                    repository.setStoppedInvalidBalanceOrStake(false, null)
+
+                    val prevUi = _state.value
+                    _state.value = EngineUiState(
+                        isRunning = false,
+                        serviceConnected = prevUi.serviceConnected,
+                        statusLine = "Session restarted — press Start to monitor",
+                        currentStake = initialBase,
+                        consecutiveLosses = 0,
+                        recoveryDeficit = 0.0,
+                        afterLossMode = cfg.afterLoss,
+                        targetMultiplier = cfg.cashOutTarget.coerceAtLeast(1.01),
+                        handAutoBetEnabled = prevUi.handAutoBetEnabled,
+                        betTargetDetected = prevUi.betTargetDetected,
+                        betTargetSummary = prevUi.betTargetSummary,
+                        cashOutTargetDetected = prevUi.cashOutTargetDetected,
+                        cashOutTargetSummary = prevUi.cashOutTargetSummary,
+                        timedAutoCashOutEnabled = cfg.timedAutoCashOutEnabled,
+                        timedAutoCashOutSeconds = cfg.timedAutoCashOutSeconds,
+                        continuousRecoveryEnabled = cfg.continuousRecoveryPinkAbove10x
+                    )
+                    repository.log(
+                        LogCategory.STRATEGY,
+                        "Session restarted cleanly",
+                        "baseStake=${StakeCalculator.formatStake(initialBase)}, startingBalance=${StakeCalculator.formatStake(cfg.startingBalance)}"
+                    )
+                    true
+                }
+            }
+        }
+    }
+
     private fun releaseBetLock() {
         invalidateTimedCashOut("Bet lock released", markSignatureInvalid = true)
         activeBet = null
@@ -1623,6 +2084,41 @@ class AutomationEngine(
         sawCancelOrFlightAfterBet = false
         sawFlightOrCrashAfterBet = false
         driver?.clearDebounceGroup("bet")
+    }
+
+    private fun hasFlightOrCashOutIndicators(map: ScreenMap): Boolean =
+        map.phase == GamePhase.IN_FLIGHT ||
+            map.liveMultiplier != null ||
+            map.cashOutButton != null ||
+            map.cancelButton != null
+
+    private fun clearPostCashOutRoundLock() {
+        postCashOutFlightActive = false
+        postCashOutRoundEndedConfirmed = false
+        postCashOutRoundEndedAwaitingOpen = false
+        postCashOutRoundEpochId = 0L
+        postCashOutConsecutiveCleanOpenScans = 0
+        lastCashedOutRoundSignature = null
+    }
+
+    private fun armPostCashOutRoundLock(
+        roundSignature: String,
+        roundEpochId: Long,
+        roundEndedNow: Boolean,
+        isBettingOpenNow: Boolean = false
+    ) {
+        lastCashedOutRoundSignature = roundSignature
+        postCashOutRoundEpochId = maxOf(postCashOutRoundEpochId, roundEpochId)
+        postCashOutConsecutiveCleanOpenScans = 0
+        if (roundEndedNow) {
+            postCashOutFlightActive = false
+            postCashOutRoundEndedConfirmed = true
+            postCashOutRoundEndedAwaitingOpen = !isBettingOpenNow
+        } else {
+            postCashOutFlightActive = true
+            postCashOutRoundEndedConfirmed = false
+            postCashOutRoundEndedAwaitingOpen = false
+        }
     }
 
     private fun resolveScreenGameId(map: ScreenMap): String =
@@ -1737,18 +2233,21 @@ class AutomationEngine(
             map.cashOutButton == null
         val refTs = activeBet?.placedAtMs ?: lockedAtMs
         val elapsedMs = if (refTs > 0L) nowMs - refTs else Long.MAX_VALUE
+        val noLiveFlightOrCashOut = map.liveMultiplier == null && map.cashOutButton == null
         val transitionedToNewBetting = map.phase == GamePhase.BETTING_OPEN &&
+            noLiveFlightOrCashOut &&
             (previousPhase == GamePhase.IN_FLIGHT || previousPhase == GamePhase.CRASHED)
         val betBtnLower = map.betButton?.primaryText()?.trim()?.lowercase().orEmpty()
         val betBtnLooksLikeActualBet = map.betButton?.isEnabled == true &&
             !betBtnLower.contains("cancel") &&
             !betBtnLower.contains("cash")
         val openBetButtonProvesIdle = map.phase == GamePhase.BETTING_OPEN &&
+            noLiveFlightOrCashOut &&
             betBtnLooksLikeActualBet &&
             (activeBet == null || sawFlightOrCrashAfterBet || alreadyCashedOut || forceRecoveredCheck || elapsedMs >= 2_500L)
         val canvasFallbackCleared = map.betButton == null &&
             map.phase != GamePhase.IN_FLIGHT &&
-            map.cashOutButton == null &&
+            noLiveFlightOrCashOut &&
             ((activeBet == null || ((sawFlightOrCrashAfterBet || alreadyCashedOut) && map.phase == GamePhase.BETTING_OPEN)) || elapsedMs >= 6_000L)
 
         if (transitionedToNewBetting || openBetButtonProvesIdle || canvasFallbackCleared) {
@@ -1967,6 +2466,17 @@ class AutomationEngine(
                     "Bet outcome unverified / pending settlement for current round"
                 } else {
                     "Bet already active for current round"
+                }
+                repository.log(LogCategory.SKIP, "Floating BET hand locked: $msg")
+                onResult?.invoke(false, msg)
+                return@launch
+            }
+
+            if (postCashOutFlightActive || postCashOutRoundEndedAwaitingOpen || map.liveMultiplier != null) {
+                val msg = if (postCashOutFlightActive || map.liveMultiplier != null) {
+                    "Post-cashout plane still in flight — wait for round end"
+                } else {
+                    "Round ended — wait for next betting window"
                 }
                 repository.log(LogCategory.SKIP, "Floating BET hand locked: $msg")
                 onResult?.invoke(false, msg)
@@ -2274,6 +2784,12 @@ class AutomationEngine(
     }
 
     suspend fun processScreenMap(map: ScreenMap, allowAutoBet: Boolean) {
+        val pendingStart = startJob
+        if (isStarting && pendingStart != null && pendingStart.isActive &&
+            kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job] !== pendingStart
+        ) {
+            pendingStart.join()
+        }
         val postAction: PostScanAction = scanMutex.withLock {
         driver?.lastScreenContext = map
         val nowMs = map.timestampMs.takeIf { it > 0L } ?: scheduler?.currentTimeMs() ?: System.currentTimeMillis()
@@ -2445,6 +2961,7 @@ class AutomationEngine(
                 liveRecordedMultipliers.clear()
                 liveMultiplierSequenceCounter = 0L
                 crashTracker.resetSession()
+                clearPostCashOutRoundLock()
                 previousPhase = GamePhase.UNKNOWN
                 lastNonFlightLiveMultiplier = null
                 lastBetTapRoundKey = null
@@ -2704,6 +3221,18 @@ class AutomationEngine(
                         )
                     )
                 }
+                val roundEndedNow = effectiveGameValid &&
+                    !hasFlightOrCashOutIndicators(map) && (
+                        (map.phase == GamePhase.CRASHED) ||
+                            crashUpdate.newCrashMultipliers.isNotEmpty() ||
+                            crashUpdate.roundCrashConfirmed
+                        )
+                armPostCashOutRoundLock(
+                    roundSignature = currentActiveAfterCrash.roundSignature,
+                    roundEpochId = currentActiveAfterCrash.roundEpochId,
+                    roundEndedNow = roundEndedNow,
+                    isBettingOpenNow = (map.phase == GamePhase.BETTING_OPEN && !hasFlightOrCashOutIndicators(map))
+                )
                 releaseBetLock()
                 persistSnapshotAfterChange(config, map, eventTimeMs)
             }
@@ -2711,10 +3240,12 @@ class AutomationEngine(
 
         // Evaluate user-configured CustomPatternStrategy rules + time schedules against CrashRecords
         val customStrategies = repository.getCustomStrategies()
+            .sortedWith(compareBy<com.example.data.model.CustomPatternStrategy>({ it.sortOrder }, { it.id }))
         val allCrashRecords = if (customStrategies.isNotEmpty()) repository.getCrashRecords() else emptyList()
         var updatedCustomStrategies = customStrategies
         var customMatchedProgress: PatternProgress? = null
         var customTriggeredDecision: StrategyDecision? = null
+        var customWinningStrategy: com.example.data.model.CustomPatternStrategy? = null
         if (customStrategies.isNotEmpty()) {
             val activeGameId = currentScreenGameId
             val sanitizedActiveGameId = activeGameId.trim().lowercase().replace(Regex("[^a-z0-9_]"), "_")
@@ -2744,7 +3275,8 @@ class AutomationEngine(
             )
 
             updatedCustomStrategies = timeBatch.updatedStrategies
-            timeBatch.updatedStrategies.forEach { upd ->
+                .sortedWith(compareBy<com.example.data.model.CustomPatternStrategy>({ it.sortOrder }, { it.id }))
+            updatedCustomStrategies.forEach { upd ->
                 val orig = stratById[upd.id]
                 if (orig == null || orig != upd) {
                     repository.updateCustomStrategy(upd)
@@ -2754,13 +3286,14 @@ class AutomationEngine(
             if (allOccs.isNotEmpty()) {
                 repository.recordPatternOccurrences(allOccs)
             }
-            val allEvents = crashBatch.events + timeBatch.events
+            val allEvents = (crashBatch.events + timeBatch.events)
+                .sortedWith(compareBy({ it.strategy.sortOrder }, { it.strategy.id }, { it.timestampMs }))
             if (allEvents.isNotEmpty()) {
                 val notifSettings = repository.getNotificationSettings()
                 allEvents.forEach { ev ->
                     strategyNotificationManager?.dispatchPatternAlert(ev, notifSettings, nowMs)
                     val eventGameMatches = ev.strategy.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                        (ev.strategy.targetGameId == "ALL" && keyMatchesActiveGame(ev.occurrenceKey))
+                        (ev.strategy.targetGameId.equals("ALL", ignoreCase = true) && keyMatchesActiveGame(ev.occurrenceKey))
                     val isNewlyObservedRecord = if (ev.triggeringRecordKey != null && initialHistoricalCrashKeys.contains(ev.triggeringRecordKey)) {
                         false
                     } else {
@@ -2769,6 +3302,7 @@ class AutomationEngine(
                             ev.timestampMs >= engineStartedAtMs
                     }
                     if (ev.notificationType == StrategyNotificationType.STRATEGY_REACHED &&
+                        ev.strategy.isEnabled &&
                         eventGameMatches &&
                         ev.occurrenceKey !in consumedPatternSignatures &&
                         customTriggeredDecision?.shouldBet != true
@@ -2780,6 +3314,7 @@ class AutomationEngine(
                         val shouldBetForEvent = isLiveEvent && config.bettingMode == BettingMode.USE_STRATEGY_RULES
                         if (shouldBetForEvent || customTriggeredDecision == null) {
                             val canonId = com.example.data.model.ContinuousRecoveryTargets.resolveId(ev.strategy)
+                            customWinningStrategy = ev.strategy
                             customTriggeredDecision = StrategyDecision(
                                 shouldBet = shouldBetForEvent,
                                 triggeredRuleName = ev.strategy.name,
@@ -2803,10 +3338,10 @@ class AutomationEngine(
                 }
             }
             if (customMatchedProgress == null || customTriggeredDecision?.shouldBet != true) {
-                val activeReached = timeBatch.updatedStrategies.firstOrNull {
+                val activeReached = updatedCustomStrategies.firstOrNull {
                     val sig = it.lastTriggeredOccurrenceKey.orEmpty()
                     val gameMatches = it.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                        (it.targetGameId == "ALL" && keyMatchesActiveGame(sig))
+                        (it.targetGameId.equals("ALL", ignoreCase = true) && keyMatchesActiveGame(sig))
                     val isNewlyObserved = sig.isNotBlank() &&
                         !initialHistoricalCrashKeys.any { hKey -> sig.contains(hKey) } &&
                         it.lastNotifiedAtMs >= engineStartedAtMs
@@ -2816,10 +3351,10 @@ class AutomationEngine(
                         sig !in consumedPatternSignatures
                 }
                 val uiOnlyReached = activeReached ?: if (customMatchedProgress == null) {
-                    timeBatch.updatedStrategies.firstOrNull {
+                    updatedCustomStrategies.firstOrNull {
                         val sig = it.lastTriggeredOccurrenceKey.orEmpty()
                         val gameMatches = it.targetGameId.equals(activeGameId, ignoreCase = true) ||
-                            (it.targetGameId == "ALL" && keyMatchesActiveGame(sig))
+                            (it.targetGameId.equals("ALL", ignoreCase = true) && keyMatchesActiveGame(sig))
                         it.isEnabled && it.currentlyReached &&
                             gameMatches &&
                             sig.isNotBlank() &&
@@ -2833,6 +3368,7 @@ class AutomationEngine(
                     val shouldBetForActive = activeReached != null && config.bettingMode == BettingMode.USE_STRATEGY_RULES
                     if (shouldBetForActive || customTriggeredDecision == null) {
                         val canonId = com.example.data.model.ContinuousRecoveryTargets.resolveId(uiOnlyReached)
+                        customWinningStrategy = uiOnlyReached
                         customTriggeredDecision = StrategyDecision(
                             shouldBet = shouldBetForActive,
                             triggeredRuleName = uiOnlyReached.name,
@@ -2856,17 +3392,71 @@ class AutomationEngine(
             }
         }
 
+        val flightOrCashOutPresent = hasFlightOrCashOutIndicators(map)
+        val betBtnLowerForPhase = map.betButton?.primaryText()?.trim()?.lowercase().orEmpty()
+        val betBtnCleanForPhase = map.betButton == null ||
+            (!betBtnLowerForPhase.contains("cancel") && !betBtnLowerForPhase.contains("cash"))
+        val hasActivePostCashOutBannerResidue = !postCashOutRoundEndedConfirmed &&
+            (map.cashedOutMultiplier != null || map.winBannerAmount != null)
+        val isCleanUnambiguousOpen = effectiveGameValid &&
+            map.gameWindowFound &&
+            map.phase == GamePhase.BETTING_OPEN &&
+            !flightOrCashOutPresent &&
+            betBtnCleanForPhase
+
+        var unlockedFromPostCashOutTransition = false
+        if (postCashOutFlightActive) {
+            val confirmedCrashEnded = effectiveGameValid && map.gameWindowFound && !flightOrCashOutPresent && (
+                map.phase == GamePhase.CRASHED ||
+                    crashUpdate.newCrashMultipliers.isNotEmpty() ||
+                    crashUpdate.roundCrashConfirmed
+                )
+            if (confirmedCrashEnded) {
+                postCashOutFlightActive = false
+                postCashOutRoundEndedConfirmed = true
+                postCashOutConsecutiveCleanOpenScans = 0
+                if (isCleanUnambiguousOpen) {
+                    postCashOutRoundEndedAwaitingOpen = false
+                    unlockedFromPostCashOutTransition = true
+                    lastCashedOutRoundSignature = null
+                } else {
+                    postCashOutRoundEndedAwaitingOpen = true
+                }
+            } else if (isCleanUnambiguousOpen &&
+                !hasActivePostCashOutBannerResidue &&
+                map.betButton?.isEnabled == true
+            ) {
+                postCashOutConsecutiveCleanOpenScans++
+                if (postCashOutConsecutiveCleanOpenScans >= 2) {
+                    postCashOutFlightActive = false
+                    postCashOutRoundEndedConfirmed = true
+                    postCashOutRoundEndedAwaitingOpen = false
+                    postCashOutConsecutiveCleanOpenScans = 0
+                    unlockedFromPostCashOutTransition = true
+                    lastCashedOutRoundSignature = null
+                }
+            } else {
+                postCashOutConsecutiveCleanOpenScans = 0
+            }
+        } else if (postCashOutRoundEndedAwaitingOpen) {
+            if (isCleanUnambiguousOpen) {
+                postCashOutRoundEndedAwaitingOpen = false
+                unlockedFromPostCashOutTransition = true
+                lastCashedOutRoundSignature = null
+            }
+        }
+
         // Release stale bet/round locks whenever live UI or phase confirms no bet is active
         val roundSettledViaCrashInOpenPhase = effectiveGameValid &&
-            map.phase == GamePhase.BETTING_OPEN &&
-            map.cancelButton == null &&
+            isCleanUnambiguousOpen &&
             activeBet == null &&
             crashUpdate.newCrashMultipliers.isNotEmpty()
         val transitionedToNewBettingRound = effectiveGameValid &&
-            map.phase == GamePhase.BETTING_OPEN &&
+            isCleanUnambiguousOpen &&
             (previousPhase == GamePhase.IN_FLIGHT ||
                 previousPhase == GamePhase.CRASHED ||
-                roundSettledViaCrashInOpenPhase)
+                roundSettledViaCrashInOpenPhase ||
+                unlockedFromPostCashOutTransition)
         var recoveredRoundEnded = false
         if (!(recoveryEval?.suppressStaleBetClear ?: false)) {
             val hadActiveBeforeClear = activeBet != null
@@ -2907,11 +3497,12 @@ class AutomationEngine(
             crashUpdate = crashUpdate
         )
 
+        val blockPrematureEpochAdvance = postCashOutFlightActive || postCashOutRoundEndedAwaitingOpen
         if (roundEpochCounter == 0L && effectiveGameValid) {
             roundEpochCounter = 1L
-        } else if (effectiveGameValid && map.phase == GamePhase.BETTING_OPEN && roundEpochCounter <= lastCompletedRoundEpochId) {
+        } else if (!blockPrematureEpochAdvance && effectiveGameValid && isCleanUnambiguousOpen && roundEpochCounter <= lastCompletedRoundEpochId) {
             roundEpochCounter = maxOf(roundEpochCounter + 1L, lastCompletedRoundEpochId + 1L)
-        } else if (transitionedToNewBettingRound || recoveredRoundEnded) {
+        } else if (!blockPrematureEpochAdvance && (transitionedToNewBettingRound || recoveredRoundEnded || unlockedFromPostCashOutTransition)) {
             roundEpochCounter++
         }
         if (activeBet == null &&
@@ -2927,7 +3518,9 @@ class AutomationEngine(
         }
 
         if (effectiveGameValid) {
-            previousPhase = map.phase
+            if (!postCashOutFlightActive || map.phase != GamePhase.BETTING_OPEN) {
+                previousPhase = map.phase
+            }
             if (map.phase != GamePhase.IN_FLIGHT) {
                 lastNonFlightLiveMultiplier = map.liveMultiplier
             }
@@ -2952,8 +3545,14 @@ class AutomationEngine(
                 nowMs = nowMs
             )
         }
-        val hasAnyCustomStrategy = updatedCustomStrategies.isNotEmpty()
-        val hasActiveCustomStrategy = updatedCustomStrategies.any { it.isEnabled }
+        val hasAnyCustomStrategyForGame = updatedCustomStrategies.any {
+            it.targetGameId.equals(currentScreenGameId, ignoreCase = true) || it.targetGameId.equals("ALL", ignoreCase = true)
+        }
+        val hasActiveCustomStrategyForGame = updatedCustomStrategies.any {
+            it.isEnabled &&
+                (it.targetGameId.equals(currentScreenGameId, ignoreCase = true) || it.targetGameId.equals("ALL", ignoreCase = true))
+        }
+        val hasEnabledLegacyRule = rules.any { it.enabled }
         val legacyLiveDecision = if (liveRecordedMultipliers.isNotEmpty() || config.bettingMode == BettingMode.BET_EVERY_ROUND) {
             legacyEvalResult.decision
         } else {
@@ -2963,9 +3562,13 @@ class AutomationEngine(
                 reason = "Waiting for qualifying live pattern"
             )
         }
+        val customTriggeredBet = customTriggeredDecision?.shouldBet == true
         val baseDecision = when {
             config.bettingMode == BettingMode.BET_EVERY_ROUND -> legacyEvalResult.decision
-            hasActiveCustomStrategy -> customTriggeredDecision ?: StrategyDecision(
+            customTriggeredBet -> customTriggeredDecision!!
+            hasEnabledLegacyRule && legacyLiveDecision.shouldBet -> legacyLiveDecision
+            customTriggeredDecision != null -> customTriggeredDecision
+            hasActiveCustomStrategyForGame -> StrategyDecision(
                 shouldBet = false,
                 triggeredRuleName = null,
                 reason = if (activeContinuousRecoveryOwner != null) {
@@ -2974,12 +3577,12 @@ class AutomationEngine(
                     "Waiting for qualifying live pattern"
                 }
             )
-            hasAnyCustomStrategy -> StrategyDecision(
+            hasEnabledLegacyRule -> legacyLiveDecision
+            hasAnyCustomStrategyForGame -> StrategyDecision(
                 shouldBet = false,
                 triggeredRuleName = null,
                 reason = "All configured strategies are OFF"
             )
-            rules.any { it.enabled } -> legacyLiveDecision
             else -> StrategyDecision(
                 shouldBet = false,
                 triggeredRuleName = null,
@@ -2999,14 +3602,22 @@ class AutomationEngine(
         }
         val effectiveProgress = when {
             config.bettingMode == BettingMode.BET_EVERY_ROUND -> legacyEvalResult.primaryProgress
+            customTriggeredBet && customMatchedProgress != null -> customMatchedProgress
+            hasEnabledLegacyRule && legacyLiveDecision.shouldBet -> legacyEvalResult.primaryProgress
             customMatchedProgress != null -> customMatchedProgress
-            hasAnyCustomStrategy -> patternDetectionEngine.computeCustomStrategiesProgress(
+            hasActiveCustomStrategyForGame -> patternDetectionEngine.computeCustomStrategiesProgress(
                 strategies = updatedCustomStrategies,
                 crashRecords = allCrashRecords,
                 nowMs = nowMs,
                 activeGameId = currentScreenGameId
             )
-            rules.any { it.enabled } -> legacyEvalResult.primaryProgress
+            hasEnabledLegacyRule -> legacyEvalResult.primaryProgress
+            hasAnyCustomStrategyForGame -> patternDetectionEngine.computeCustomStrategiesProgress(
+                strategies = updatedCustomStrategies,
+                crashRecords = allCrashRecords,
+                nowMs = nowMs,
+                activeGameId = currentScreenGameId
+            )
             else -> PatternProgress(
                 ruleName = "No Strategies",
                 matchedCount = 0,
@@ -3023,6 +3634,52 @@ class AutomationEngine(
         )
         val decision = evalResult.decision
         val signalQualifiedAtElapsedMs = if (decision.shouldBet) executionClockMs() else 0L
+        val signalWinningCustom = if (customTriggeredBet) customWinningStrategy else null
+        val signalSourceType = when {
+            config.bettingMode == BettingMode.BET_EVERY_ROUND -> StrategySignalSourceType.BET_EVERY_ROUND
+            signalWinningCustom != null -> {
+                if (signalWinningCustom.strategyGroup == com.example.data.model.StrategyGroup.TIME_INTERVAL ||
+                    signalWinningCustom.strategyMode == com.example.data.model.StrategyMode.STRATEGY_B_BIG_INTERVALS
+                ) {
+                    StrategySignalSourceType.CUSTOM_TIME_WAIT
+                } else {
+                    StrategySignalSourceType.CUSTOM_MULTIPLIER_PATTERN
+                }
+            }
+            decision.isContinuousRecovery -> StrategySignalSourceType.CONTINUOUS_RECOVERY
+            else -> StrategySignalSourceType.LEGACY_RULE
+        }
+        val currentRoundKey = computeRoundKey(map)
+        val sequenceSummary = liveRecordedMultipliers.take(8)
+            .joinToString(", ") { "${StakeCalculator.formatStake(it)}x" }
+            .ifBlank { "none" }
+        val signalOwnership = if (decision.shouldBet) {
+            val stratName = decision.triggeredRuleName?.takeIf { it.isNotBlank() }
+                ?: evalResult.primaryProgress.ruleName.takeIf { it.isNotBlank() }
+                ?: signalSourceType.name
+            val stratId = when {
+                signalWinningCustom != null -> "custom:${signalWinningCustom.id}"
+                decision.strategyDbId != null -> "strategy:${decision.strategyDbId}"
+                else -> "${signalSourceType.name}:$stratName"
+            }
+            StrategySignalOwnership(
+                gameId = currentScreenGameId,
+                sessionGeneration = preparationSessionGeneration.get(),
+                roundKey = currentRoundKey,
+                roundEpochId = roundEpochCounter,
+                strategyIdentity = stratId,
+                strategyName = stratName,
+                sourceType = signalSourceType,
+                signalCreatedAtMs = nowMs,
+                triggerSignature = evalResult.primaryProgress.triggerSignature,
+                triggerConditions = decision.reason,
+                sequenceSummary = sequenceSummary,
+                strategyDbId = decision.strategyDbId ?: signalWinningCustom?.id,
+                canonicalStrategyId = decision.canonicalStrategyId
+            )
+        } else {
+            null
+        }
 
         // Dispatch pattern alerts: High Signal (time to bet alarm) or Pre-Signal (approaching warning)
         patternAlertManager?.processPatternProgress(
@@ -3030,24 +3687,51 @@ class AutomationEngine(
             gameSite = map.siteUrl.ifBlank { map.gameName }
         )
 
-        val currentRoundKey = computeRoundKey(map)
+        // Signals that fire/pass while the current plane is still flying must never replay after round end
+        if (currentlyRunning &&
+            effectiveGameValid &&
+            (activeBet != null || postCashOutFlightActive) &&
+            map.phase == GamePhase.IN_FLIGHT &&
+            crashUpdate.newCrashMultipliers.isEmpty() &&
+            config.bettingMode == BettingMode.USE_STRATEGY_RULES
+        ) {
+            val sigToConsume = evalResult.primaryProgress.triggerSignature
+            if (decision.shouldBet && sigToConsume.isNotBlank() && sigToConsume !in consumedPatternSignatures) {
+                consumedPatternSignatures.add(sigToConsume)
+                repository.saveConsumedTriggerSignature(sigToConsume)
+            }
+            updatedCustomStrategies.forEach { cs ->
+                val csSig = cs.lastTriggeredOccurrenceKey.orEmpty()
+                if (cs.isEnabled && cs.currentlyReached && csSig.isNotBlank() &&
+                    cs.lastNotifiedAtMs >= engineStartedAtMs &&
+                    csSig !in consumedPatternSignatures &&
+                    (cs.targetGameId.equals(currentScreenGameId, ignoreCase = true) || cs.targetGameId == "ALL")
+                ) {
+                    consumedPatternSignatures.add(csSig)
+                    repository.saveConsumedTriggerSignature(csSig)
+                }
+            }
+        }
+
         val calibratedTarget = calibratedBetBounds ?: calibratedHandBounds
         val calibratedCashOutTarget = activeCashOutTargetBounds()
-        val betButtonReady = map.phase == GamePhase.BETTING_OPEN &&
-            map.cancelButton == null &&
+        val betButtonReady = isCleanUnambiguousOpen &&
             (map.betButton?.isEnabled == true || (calibratedTarget != null && map.stakeField != null))
         val currentRoundUnsettledLock = pendingSettlementBets.any {
             it.roundSignature == currentRoundKey && !isBetAlreadyCashedOut(it, map)
         }
         val handState = when {
             activeBet != null || map.cancelButton != null || currentRoundUnsettledLock || lockedRoundKey == currentRoundKey -> FloatingHandState.LOCKED
+            postCashOutFlightActive || postCashOutRoundEndedAwaitingOpen -> FloatingHandState.LOCKED
             betButtonReady && (decision.shouldBet || !_state.value.isRunning) -> FloatingHandState.READY
             else -> FloatingHandState.WAITING
         }
-        val handStatusText = when (handState) {
-            FloatingHandState.LOCKED -> "Locked"
-            FloatingHandState.READY -> if (evalResult.primaryProgress.isMatched) "Pattern Ready" else if (calibratedTarget != null) "Target Ready" else "Ready to Bet"
-            FloatingHandState.WAITING -> "Waiting"
+        val handStatusText = when {
+            postCashOutFlightActive -> "Cashed out · In flight"
+            postCashOutRoundEndedAwaitingOpen -> "Round ended · Wait open"
+            handState == FloatingHandState.LOCKED -> "Locked"
+            handState == FloatingHandState.READY -> if (evalResult.primaryProgress.isMatched) "Pattern Ready" else if (calibratedTarget != null) "Target Ready" else "Ready to Bet"
+            else -> "Waiting"
         }
 
         val activeBetRef = activeBet
@@ -3098,8 +3782,51 @@ class AutomationEngine(
             CrashMonitorStatus.TRACKING_LIVE -> "Live (${crashUpdate.monitoredCrashCount} crashes)"
         }
 
-        val (authoritativeStake, authoritativeLosses, authoritativeDeficit) =
+        var (authoritativeStake, authoritativeLosses, authoritativeDeficit) =
             resolveSyncedProgressionForScreenMap(config, currentlyRunning)
+        if (effectiveGameValid && map.gameWindowFound) {
+            evaluateLiveBalanceAndRecalculateIfEligible(
+                map = map,
+                config = config,
+                hasActiveRecovery = authoritativeLosses > 0 ||
+                    authoritativeDeficit > 0.01 ||
+                    activeContinuousRecoveryOwner != null
+            )
+            val refreshed = resolveSyncedProgressionForScreenMap(config, currentlyRunning)
+            authoritativeStake = refreshed.first
+            authoritativeLosses = refreshed.second
+            authoritativeDeficit = refreshed.third
+        }
+
+        val liveFieldStakeVal = map.stakeField?.primaryText()?.let { AccessibilityController.parseNumericValue(it) }
+        val liveFieldMatchesAuth = liveFieldStakeVal != null &&
+            kotlin.math.abs(liveFieldStakeVal - authoritativeStake) <= config.stakeTolerance
+        val preparedStakeValidNow = map.stakeField?.let { sf ->
+            driver?.validatePreparedStake(
+                expectedValue = authoritativeStake,
+                tolerance = config.stakeTolerance,
+                expectedProgressionVersion = authoritativeProgressionVersion,
+                expectedGameId = currentScreenGameId,
+                expectedPackageName = map.packageName,
+                expectedSessionGeneration = preparationSessionGeneration.get(),
+                liveField = sf
+            )?.valid == true
+        } == true
+        val computedRoundTransitionStage = when {
+            activeBet != null || isBetActionPending || isBetExecutionQueuedOrRunning || map.cancelButton != null || currentRoundUnsettledLock ->
+                RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT
+            postCashOutFlightActive ->
+                RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT
+            postCashOutRoundEndedAwaitingOpen || (map.gameWindowFound && map.phase == GamePhase.CRASHED && !flightOrCashOutPresent) ->
+                RoundTransitionStage.ROUND_ENDED_AWAITING_BETTING_OPEN
+            isCleanUnambiguousOpen ->
+                if (preparedStakeValidNow || (liveFieldMatchesAuth && driver?.hasImeWindow() != true)) {
+                    RoundTransitionStage.BETTING_OPEN_STAKE_VERIFIED
+                } else {
+                    RoundTransitionStage.BETTING_OPEN_STAKE_UNVERIFIED
+                }
+            else -> RoundTransitionStage.IDLE
+        }
 
         _state.update {
             val displayGameName = if (!map.gameWindowFound && activeSessionSnapshot?.gameTitle?.isNotBlank() == true) {
@@ -3115,6 +3842,7 @@ class AutomationEngine(
             val nextRecoveryState = recoveryEval?.recoveryState ?: it.recoveryState
             val nextRecoveryMsg = recoveryEval?.statusMessage
             val nextStatusLine = when {
+                !it.isRunning && (it.statusLine.startsWith("Stopped:") || it.statusLine.startsWith("Stopped (Safety):")) -> it.statusLine
                 wasRunningBeforeCrash && !it.isRunning && it.statusLine.startsWith("Stopped:") -> it.statusLine
                 !nextRecoveryMsg.isNullOrBlank() -> nextRecoveryMsg
                 else -> buildStatusLine(map, decision, crashUpdate)
@@ -3158,6 +3886,7 @@ class AutomationEngine(
                 isContinuousRecoveryActive = activeContinuousRecoveryOwner != null,
                 continuousRecoveryStrategyId = activeContinuousRecoveryOwner,
                 continuousRecoveryStrategyName = activeContinuousRecoveryName,
+                roundTransitionStage = computedRoundTransitionStage,
                 statusLine = nextStatusLine
             )
         }
@@ -3216,6 +3945,10 @@ class AutomationEngine(
             !isStalePreBetScan &&
             !alreadyTappedInRound &&
             roundKey !in roundBetAcceptedSignatures &&
+            roundKey != lastCashedOutRoundSignature &&
+            !postCashOutFlightActive &&
+            !postCashOutRoundEndedAwaitingOpen &&
+            !flightOrCashOutPresent &&
             betButtonLooksClean &&
             _state.value.isRunning &&
             _state.value.betLifecycleState == BetLifecycleState.WAITING_FOR_SIGNAL &&
@@ -3230,36 +3963,54 @@ class AutomationEngine(
             decision.shouldBet
 
         if (canAutoBet && map.stakeField != null && (map.betButton != null || calibratedTarget != null)) {
-            lastTransientDomRescanKey = null
-            val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
-            if (transientDomRescanJob != null && transientDomRescanJob !== currentJob) {
-                transientDomRescanJob?.cancel()
-            }
-            transientDomRescanJob = null
-            val detectedAtMs = scanStartElapsedMs
-            val qualifiedAtMs = signalQualifiedAtElapsedMs.takeIf { it > 0L } ?: executionClockMs()
-            isBetExecutionQueuedOrRunning = true
-            transitionBetLifecycle(BetLifecycleState.SIGNAL_CONFIRMED)
-            val requestedAtMs = requestBetExecutionPriority()
-            PostScanAction.ExecuteAutoBet(
-                map = map,
-                preferredBetBounds = calibratedTarget ?: map.betButton?.bounds,
-                customDecisionOverride = customTriggeredDecision,
-                customProgressOverride = customMatchedProgress,
-                signalDetectedAtMs = detectedAtMs,
-                signalQualifiedAtMs = qualifiedAtMs,
-                executionRequestedAtMs = requestedAtMs,
-                evaluatedConfig = config,
-                evaluatedRules = rules,
-                evaluatedCustomStrategies = updatedCustomStrategies,
-                evaluatedDecision = decision,
-                evaluatedProgress = evalResult.primaryProgress,
-                evaluatedRoundKey = roundKey,
-                evaluatedGameId = currentScreenGameId,
-                evaluatedRoundEpoch = roundEpochCounter,
-                evaluatedSessionGeneration = preparationSessionGeneration.get(),
-                evaluatedScanSequence = scheduler?.totalScansExecuted ?: 0
+            val scanSafetyError = validateBalanceAndStakeSafety(
+                config = config,
+                proposedStake = authoritativeStake,
+                liveBalance = map.balance,
+                checkBalance = map.gameWindowFound
             )
+            if (scanSafetyError != null) {
+                PostScanAction.FailClosedSafetyStop(scanSafetyError)
+            } else {
+                lastTransientDomRescanKey = null
+                val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                if (transientDomRescanJob != null && transientDomRescanJob !== currentJob) {
+                    transientDomRescanJob?.cancel()
+                }
+                transientDomRescanJob = null
+                if (signalOwnership != null) {
+                    repository.log(
+                        LogCategory.STRATEGY,
+                        "Qualified bet signal: ${signalOwnership.strategyName}",
+                        "sourceType=${signalOwnership.sourceType.name}; game=${signalOwnership.gameId}; round=${signalOwnership.roundKey}; conditions=${signalOwnership.triggerConditions}; seq=${signalOwnership.sequenceSummary}"
+                    )
+                }
+                val detectedAtMs = scanStartElapsedMs
+                val qualifiedAtMs = signalQualifiedAtElapsedMs.takeIf { it > 0L } ?: executionClockMs()
+                isBetExecutionQueuedOrRunning = true
+                transitionBetLifecycle(BetLifecycleState.SIGNAL_CONFIRMED)
+                val requestedAtMs = requestBetExecutionPriority()
+                PostScanAction.ExecuteAutoBet(
+                    map = map,
+                    preferredBetBounds = calibratedTarget ?: map.betButton?.bounds,
+                    customDecisionOverride = if (customTriggeredBet) customTriggeredDecision else null,
+                    customProgressOverride = if (customTriggeredBet) customMatchedProgress else null,
+                    signalDetectedAtMs = detectedAtMs,
+                    signalQualifiedAtMs = qualifiedAtMs,
+                    executionRequestedAtMs = requestedAtMs,
+                    evaluatedConfig = config,
+                    evaluatedRules = rules,
+                    evaluatedCustomStrategies = updatedCustomStrategies,
+                    evaluatedDecision = decision,
+                    evaluatedProgress = evalResult.primaryProgress,
+                    evaluatedRoundKey = roundKey,
+                    evaluatedGameId = currentScreenGameId,
+                    evaluatedRoundEpoch = roundEpochCounter,
+                    evaluatedSessionGeneration = preparationSessionGeneration.get(),
+                    evaluatedScanSequence = scheduler?.totalScansExecuted ?: 0,
+                    evaluatedSignalOwnership = signalOwnership
+                )
+            }
         } else if (awaitingConfirmedDelayedCrash &&
             allowAutoBet &&
             _state.value.isRunning &&
@@ -3351,6 +4102,9 @@ class AutomationEngine(
         } // end scanMutex.withLock
 
         when (postAction) {
+            is PostScanAction.FailClosedSafetyStop -> {
+                triggerFailClosedSafetyStop(postAction.reason)
+            }
             is PostScanAction.ExecuteAutoBet -> {
                 executeBetForMap(
                     map = postAction.map,
@@ -3372,7 +4126,8 @@ class AutomationEngine(
                     evaluatedGameId = postAction.evaluatedGameId,
                     evaluatedRoundEpoch = postAction.evaluatedRoundEpoch,
                     evaluatedSessionGeneration = postAction.evaluatedSessionGeneration,
-                    evaluatedScanSequence = postAction.evaluatedScanSequence
+                    evaluatedScanSequence = postAction.evaluatedScanSequence,
+                    evaluatedSignalOwnership = postAction.evaluatedSignalOwnership
                 )
             }
             is PostScanAction.RunBackgroundPreEdit -> {
@@ -3431,7 +4186,7 @@ class AutomationEngine(
         config: StrategyConfig,
         currentlyRunning: Boolean
     ): Triple<Double, Int, Double> = progressionLock.withLock {
-        val clampedConfigBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+        val clampedConfigBase = resolveEffectiveBaseStake(config)
         val auth = repository.getAuthoritativeProgression(clampedConfigBase)
         val hasPreservedSession = activeSessionSnapshot?.let {
             it.sessionActive && !it.intentionallyStopped &&
@@ -3503,7 +4258,7 @@ class AutomationEngine(
         val currentDriver = driver ?: return
         val stakeField = map.stakeField ?: return
         if (betPriorityRequests.get() > 0) return
-        if (!_state.value.isRunning || sessionIntentionallyStopped) return
+        if (!_state.value.isRunning || sessionIntentionallyStopped || repository.isStoppedInvalidBalanceOrStake()) return
         if (!map.gameWindowFound || !betButtonLooksClean) return
         if (map.cancelButton != null || map.cashOutButton != null) return
         if (activeBet != null || lockedRoundKey != null || isBetActionPending || isBetExecutionQueuedOrRunning) return
@@ -3519,6 +4274,15 @@ class AutomationEngine(
                 (nowMs - pending.createdAtMs) in 0L until holdWindowMs
         }
         if (hasActiveDelayedCrashHold) return
+        val hasUnsettledCurrentFlightCashOut = pendingSettlementBets.any { pending ->
+            !pending.isTapUncertain &&
+                pending.roundEpochId >= roundEpochCounter &&
+                (pending.observedCashOutMultiplier != null ||
+                    pending.observedWinAmount != null ||
+                    isSignatureCashedOut(pending.roundSignature)) &&
+                betMatchesScreenGame(pending, currentScreenGameId)
+        }
+        if (hasUnsettledCurrentFlightCashOut) return
 
         val phaseAllowsPreEdit = when (map.phase) {
             GamePhase.BETTING_OPEN, GamePhase.CRASHED -> true
@@ -3528,7 +4292,7 @@ class AutomationEngine(
         if (!phaseAllowsPreEdit) return
         if (!stakeField.isVisible || !stakeField.isEnabled || !stakeField.isEditable) return
 
-        val clampedBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+        val clampedBase = resolveEffectiveBaseStake(config)
         val sessionGen = preparationSessionGeneration.get()
         val (initialDesiredStake, initialAuthVersion) = progressionLock.withLock {
             val auth = repository.getAuthoritativeProgression(clampedBase)
@@ -3540,7 +4304,7 @@ class AutomationEngine(
             )
             resolved.targetStake to resolved.version
         }
-        if (!initialDesiredStake.isFinite() || initialDesiredStake <= 0.0) return
+        if (validateBalanceAndStakeSafety(config, initialDesiredStake, map.balance, checkBalance = true) != null) return
 
         val actualStakeFieldText = stakeField.text.ifBlank { stakeField.contentDescription }
         val currentFieldValue = AccessibilityController.parseNumericValue(actualStakeFieldText)
@@ -3685,6 +4449,76 @@ class AutomationEngine(
         }
     }
 
+    private fun validateSignalOwnershipBeforeExecution(
+        ownership: StrategySignalOwnership,
+        currentGameId: String,
+        currentRoundKey: String,
+        currentRoundEpochId: Long,
+        currentSessionGen: Long,
+        nowMs: Long,
+        windowExpiryMs: Long,
+        customStrategies: List<com.example.data.model.CustomPatternStrategy>,
+        legacyRules: List<StrategyRule>
+    ): String? {
+        if (ownership.strategyIdentity.isBlank() || ownership.strategyName.isBlank()) {
+            return "Signal rejected: missing strategy ownership"
+        }
+        if (ownership.sessionGeneration != currentSessionGen) {
+            return "Signal rejected: session generation mismatch (${ownership.sessionGeneration} != $currentSessionGen)"
+        }
+        if (ownership.gameId.isNotBlank() && currentGameId.isNotBlank() &&
+            !ownership.gameId.equals("unknown", ignoreCase = true) &&
+            !currentGameId.equals("unknown", ignoreCase = true) &&
+            !ownership.gameId.equals(currentGameId, ignoreCase = true)
+        ) {
+            return "Signal rejected: game mismatch (${ownership.gameId} != $currentGameId)"
+        }
+        if (ownership.roundEpochId != currentRoundEpochId) {
+            return "Signal rejected: round epoch mismatch (${ownership.roundEpochId} != $currentRoundEpochId)"
+        }
+        if (ownership.roundKey.isNotBlank() && currentRoundKey.isNotBlank() && ownership.roundKey != currentRoundKey) {
+            return "Signal rejected: round key mismatch (${ownership.roundKey} != $currentRoundKey)"
+        }
+        if (ownership.triggerSignature.isNotBlank() && ownership.triggerSignature in consumedPatternSignatures) {
+            return "Signal rejected: trigger signature already consumed"
+        }
+        if (windowExpiryMs > 0L && ownership.signalCreatedAtMs > 0L && (nowMs - ownership.signalCreatedAtMs) > windowExpiryMs) {
+            return "Signal rejected: betting window expired (${nowMs - ownership.signalCreatedAtMs}ms > ${windowExpiryMs}ms)"
+        }
+        when (ownership.sourceType) {
+            StrategySignalSourceType.CUSTOM_MULTIPLIER_PATTERN,
+            StrategySignalSourceType.CUSTOM_TIME_WAIT -> {
+                val matched = customStrategies.firstOrNull { strat ->
+                    (ownership.strategyDbId != null && strat.id == ownership.strategyDbId) ||
+                        strat.name == ownership.strategyName
+                }
+                if (matched == null) {
+                    return "Signal rejected: custom strategy no longer exists (${ownership.strategyName})"
+                }
+                if (!matched.isEnabled) {
+                    return "Signal rejected: custom strategy is disabled (${matched.name})"
+                }
+                if (!matched.targetGameId.equals("ALL", ignoreCase = true) &&
+                    !matched.targetGameId.equals(currentGameId, ignoreCase = true)
+                ) {
+                    return "Signal rejected: custom strategy belongs to ${matched.targetGameId}, not $currentGameId"
+                }
+            }
+            StrategySignalSourceType.LEGACY_RULE -> {
+                val matched = legacyRules.firstOrNull { it.name == ownership.strategyName }
+                if (matched == null) {
+                    return "Signal rejected: legacy rule no longer exists (${ownership.strategyName})"
+                }
+                if (!matched.enabled) {
+                    return "Signal rejected: legacy rule is disabled (${matched.name})"
+                }
+            }
+            StrategySignalSourceType.BET_EVERY_ROUND,
+            StrategySignalSourceType.CONTINUOUS_RECOVERY -> Unit
+        }
+        return null
+    }
+
     private suspend fun executeBetForMap(
         map: ScreenMap,
         manualOverrideDecision: StrategyDecision?,
@@ -3706,6 +4540,7 @@ class AutomationEngine(
         evaluatedRoundEpoch: Long? = null,
         evaluatedSessionGeneration: Long? = null,
         evaluatedScanSequence: Int? = null,
+        evaluatedSignalOwnership: StrategySignalOwnership? = null,
         onResult: ((Boolean, String) -> Unit)? = null
     ) {
         val detectedAtMs = if (signalDetectedAtMs >= 0L) signalDetectedAtMs else executionClockMs()
@@ -3717,6 +4552,7 @@ class AutomationEngine(
         }
         waitForPreEditHandover()
         var callbackOutcome: Pair<Boolean, String>? = null
+        var safetyStopReasonToTrigger: String? = null
         try {
             val seq = betSequence
             if (seq == null) {
@@ -3777,13 +4613,51 @@ class AutomationEngine(
                     }
                 }
 
+                if (postCashOutFlightActive || postCashOutRoundEndedAwaitingOpen || effectiveScreenMap.liveMultiplier != null) {
+                    if (_state.value.betLifecycleState == BetLifecycleState.SIGNAL_CONFIRMED) {
+                        transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+                    }
+                    val lockMsg = if (postCashOutFlightActive || effectiveScreenMap.liveMultiplier != null) {
+                        "Post-cashout round still in flight — waiting for crash before next bet"
+                    } else {
+                        "Round ended — waiting for confirmed betting window"
+                    }
+                    repository.log(LogCategory.SKIP, lockMsg)
+                    callbackOutcome = false to lockMsg
+                    return@withLock
+                }
+
                 val nowMs = map.timestampMs.takeIf { it > 0L } ?: scheduler?.currentTimeMs() ?: System.currentTimeMillis()
                 clearStaleBetLockIfNeeded(map, nowMs)
                 val roundKey = computeRoundKey(map)
+                if (!isManualTrigger && evaluatedSignalOwnership != null) {
+                    val customCheckList = evaluatedCustomStrategies ?: repository.getCustomStrategies()
+                    val ownershipError = validateSignalOwnershipBeforeExecution(
+                        ownership = evaluatedSignalOwnership,
+                        currentGameId = currentScreenGameId,
+                        currentRoundKey = computeRoundKey(effectiveScreenMap),
+                        currentRoundEpochId = roundEpochCounter,
+                        currentSessionGen = currentSessionGen,
+                        nowMs = effectiveScreenMap.timestampMs.takeIf { it > 0L } ?: nowMs,
+                        windowExpiryMs = config.bettingWindowExpiryMs,
+                        customStrategies = customCheckList,
+                        legacyRules = rules
+                    )
+                    if (ownershipError != null) {
+                        if (_state.value.betLifecycleState == BetLifecycleState.SIGNAL_CONFIRMED) {
+                            transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+                        }
+                        repository.log(LogCategory.SKIP, ownershipError)
+                        callbackOutcome = false to ownershipError
+                        return@withLock
+                    }
+                }
                 val currentRoundPending = hasPendingBetForRound(roundKey)
-                val latestObservedCancelOrCashOut = scheduler?.lastScreenMap?.let {
-                    it.timestampMs > map.timestampMs && (it.cancelButton != null || it.cashOutButton != null)
-                } == true
+                val latestObservedCancelOrCashOut = scanAdvancedSinceEval &&
+                    latestLiveMap != null &&
+                    latestLiveMap !== map &&
+                    latestLiveMap.timestampMs >= map.timestampMs &&
+                    (latestLiveMap.cancelButton != null || latestLiveMap.cashOutButton != null)
                 val curLifecycle = _state.value.betLifecycleState
                 val hasActiveOrCurrentPending = activeBet != null ||
                     currentRoundPending ||
@@ -3845,7 +4719,7 @@ class AutomationEngine(
                     val gatedLegacyOrCustom = if (manualOverrideDecision == null &&
                         customDecisionOverride == null &&
                         config.bettingMode != BettingMode.BET_EVERY_ROUND &&
-                        customStrategiesList.isNotEmpty()
+                        !rules.any { it.enabled && evalResult.decision.shouldBet }
                     ) {
                         StrategyDecision(false, null, "Waiting for qualifying live pattern")
                     } else {
@@ -3884,24 +4758,29 @@ class AutomationEngine(
                 }
                 transitionBetLifecycle(BetLifecycleState.BET_REQUESTED)
 
+                val effectiveBaseAtBet = resolveEffectiveBaseStake(config)
                 val stake = progressionLock.withLock {
-                    val fallbackBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
-                    val auth = repository.getAuthoritativeProgression(fallbackBase)
+                    val auth = repository.getAuthoritativeProgression(effectiveBaseAtBet)
                     StakeCalculator.resolveAuthoritativeRecovery(
                         config = config,
                         progression = auth,
                         hasContinuousRecoveryOwner = activeContinuousRecoveryOwner != null
                     ).targetStake
                 }
-                if (!stake.isFinite() || stake <= 0.0) {
-                    val msg = "Invalid recovery stake state — aborting bet safely"
-                    repository.log(LogCategory.ERROR, msg)
+                val safetyErr = validateBalanceAndStakeSafety(
+                    config = config,
+                    proposedStake = stake,
+                    liveBalance = effectiveScreenMap.balance,
+                    checkBalance = effectiveScreenMap.gameWindowFound
+                )
+                if (safetyErr != null) {
                     transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
-                    callbackOutcome = false to msg
+                    safetyStopReasonToTrigger = safetyErr
+                    callbackOutcome = false to "Stopped (Safety): $safetyErr"
                     return@withLock
                 }
                 val todayProfit = repository.getTodayProfit()
-                val balanceBefore = map.balance
+                val balanceBefore = effectiveScreenMap.balance ?: map.balance
 
                 if (!isManualTrigger && roundKey != lastBetTapRoundKey) {
                     driver?.clearDebounceGroup("bet")
@@ -3926,7 +4805,7 @@ class AutomationEngine(
                             transitionBetLifecycle(BetLifecycleState.BET_DISPATCHED)
                         },
                         authoritativeProgressionProvider = {
-                            val fallbackBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+                            val fallbackBase = resolveEffectiveBaseStake(config)
                             repository.getAuthoritativeProgression(fallbackBase)
                         },
                         hasContinuousRecoveryOwnerProvider = { activeContinuousRecoveryOwner != null },
@@ -3937,7 +4816,8 @@ class AutomationEngine(
                         sessionPackage = map.packageName,
                         sessionGeneration = currentSessionGen,
                         preparedAutoCashOutState = map.autoCashOutState,
-                        preparedAutoCashOutTarget = map.autoCashOutTarget
+                        preparedAutoCashOutTarget = map.autoCashOutTarget,
+                        isRoundTransitionLocked = postCashOutFlightActive || postCashOutRoundEndedAwaitingOpen
                     )
                     lastBetExecutionTimings = result.timings
 
@@ -3952,7 +4832,7 @@ class AutomationEngine(
                     }
 
                     val (versionAtBet, recoveryAfterSeq) = progressionLock.withLock {
-                        val fallbackBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+                        val fallbackBase = resolveEffectiveBaseStake(config)
                         val latestAuth = repository.getAuthoritativeProgression(fallbackBase)
                         val latestResolved = StakeCalculator.resolveAuthoritativeRecovery(
                             config = config,
@@ -4010,7 +4890,7 @@ class AutomationEngine(
                                 createdAtMs = betEventTimeMs,
                                 roundEpochId = roundEpochCounter,
                                 isTapUncertain = false,
-                                baseStakeAtBet = config.baseStake,
+                                baseStakeAtBet = effectiveBaseAtBet,
                                 afterLossModeAtBet = config.afterLoss,
                                 addAmountAtBet = config.addAmount,
                                 stopAfterLossesAtBet = config.stopAfterLosses,
@@ -4042,6 +4922,7 @@ class AutomationEngine(
                                     handState = FloatingHandState.LOCKED,
                                     handStatusText = "Locked",
                                     handAction = BetHandAction.BET,
+                                    roundTransitionStage = RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT,
                                     cashOutHandStage = if (config.timedAutoCashOutEnabled) {
                                         CashOutHandStage.WAITING_FOR_ACTIVE_FLIGHT
                                     } else {
@@ -4091,7 +4972,7 @@ class AutomationEngine(
                                         isTapUncertain = true,
                                         awaitingDelayedCrashRead = tapTimedOutInFlight,
                                         canClaimScreenBanner = true,
-                                        baseStakeAtBet = config.baseStake,
+                                        baseStakeAtBet = effectiveBaseAtBet,
                                         afterLossModeAtBet = config.afterLoss,
                                         addAmountAtBet = config.addAmount,
                                         stopAfterLossesAtBet = config.stopAfterLosses,
@@ -4122,7 +5003,16 @@ class AutomationEngine(
                             if (stoppedByLimit) {
                                 stop(result.reason.removePrefix("Stopped:").trim())
                             } else {
-                                _state.update { it.copy(statusLine = result.reason) }
+                                _state.update {
+                                    it.copy(
+                                        roundTransitionStage = if (result.tapDispatched) {
+                                            RoundTransitionStage.BET_ACTIVE_AWAITING_RESULT
+                                        } else {
+                                            it.roundTransitionStage
+                                        },
+                                        statusLine = result.reason
+                                    )
+                                }
                                 val canScheduleTransientRetry = !isManualTrigger &&
                                     !result.tapDispatched &&
                                     _state.value.isRunning &&
@@ -4183,6 +5073,10 @@ class AutomationEngine(
         } finally {
             isBetExecutionQueuedOrRunning = false
             releaseBetExecutionPriority()
+        }
+        val stopReason = safetyStopReasonToTrigger
+        if (stopReason != null) {
+            triggerFailClosedSafetyStop(stopReason)
         }
         callbackOutcome?.let { (ok, msg) -> onResult?.invoke(ok, msg) }
     }
@@ -4838,6 +5732,15 @@ class AutomationEngine(
             )
 
             val resultLine = if (resolvedWon) {
+                val roundStillInFlight = hasFlightOrCashOutIndicators(latestMap)
+                if (bet.roundEpochId == 0L || bet.roundEpochId >= roundEpochCounter) {
+                    armPostCashOutRoundLock(
+                        roundSignature = bet.roundSignature,
+                        roundEpochId = bet.roundEpochId,
+                        roundEndedNow = !roundStillInFlight,
+                        isBettingOpenNow = (latestMap.phase == GamePhase.BETTING_OPEN && !roundStillInFlight)
+                    )
+                }
                 "Won (${StakeCalculator.formatStake(crashMult)}x >= ${StakeCalculator.formatStake(targetMult)}x) -> Reset stake"
             } else {
                 "Lost (${StakeCalculator.formatStake(crashMult)}x < ${StakeCalculator.formatStake(targetMult)}x) -> Next stake ${StakeCalculator.formatStake(progression.nextStake)}"
@@ -4916,7 +5819,8 @@ class AutomationEngine(
         targetMult: Double
     ): StakeProgressionResult = progressionLock.withLock {
         val liveCfg = repository.getConfig()
-        val betBaseStake = bet.baseStakeAtBet ?: liveCfg.baseStake
+        val effectiveLiveBase = resolveEffectiveBaseStake(liveCfg)
+        val betBaseStake = bet.baseStakeAtBet ?: effectiveLiveBase
         val betAfterLoss = bet.afterLossModeAtBet ?: liveCfg.afterLoss
         val betAddAmount = bet.addAmountAtBet ?: liveCfg.addAmount
         val betStopAfterLosses = bet.stopAfterLossesAtBet ?: liveCfg.stopAfterLosses
@@ -4971,12 +5875,12 @@ class AutomationEngine(
                 maxStake = liveCfg.maxStake
             )
         }
-        val savedAuth = repository.saveAuthoritativeProgression(
+        var finalSavedAuth = repository.saveAuthoritativeProgression(
             currentStake = result.nextStake,
             consecutiveLosses = result.consecutiveLosses,
             recoveryDeficit = result.recoveryDeficit
         )
-        authoritativeProgressionVersion = savedAuth.version
+        authoritativeProgressionVersion = finalSavedAuth.version
         if (bet.roundEpochId > 0L) {
             latestSettledBetEpoch = maxOf(latestSettledBetEpoch, bet.roundEpochId)
         }
@@ -5003,9 +5907,10 @@ class AutomationEngine(
         val wasInRecovery = prevLosses > 0 || prevDeficit > 0.01 || activeContinuousRecoveryOwner != null
         val postOutcomeRecovery = StakeCalculator.resolveAuthoritativeRecovery(
             config = liveCfg,
-            progression = savedAuth,
+            progression = finalSavedAuth,
             hasContinuousRecoveryOwner = activeContinuousRecoveryOwner != null
         )
+        var finalNextStake = result.nextStake
         if (won) {
             if (wasInRecovery) {
                 transitionRecoveryStage(RecoveryStageState.CONFIRMED_RECOVERY_WIN)
@@ -5015,6 +5920,54 @@ class AutomationEngine(
                     transitionRecoveryStage(RecoveryStageState.RECOVERY_COMPLETED)
                 } else {
                     transitionRecoveryStage(RecoveryStageState.NO_RECOVERY_REQUIRED)
+                }
+                // Apply any pending growth or drop recalculations accumulated during active recovery
+                val verifiedBal = repository.getLastVerifiedGameBalance()
+                if (verifiedBal != null && verifiedBal > 0.0 && liveCfg.autoBalanceBaseStakeEnabled) {
+                    val verifiedNonZero = verifiedBal
+                    val refBal = repository.getLastAcceptedBalanceReference() ?: verifiedNonZero
+                    val growthPct = StakeCalculator.computeGrowthPercentage(verifiedNonZero, refBal)
+                    val dropPct = StakeCalculator.computeDropPercentage(verifiedNonZero, refBal)
+                    var recalculatedBase: Double? = null
+                    if (repository.isPendingGrowthRecalc() || growthPct >= liveCfg.balanceGrowthRecalcPercentage) {
+                        val newBase = StakeCalculator.calculatePercentageBaseStake(verifiedNonZero, liveCfg.baseStakePercentage)
+                        val clamped = StakeCalculator.clampStake(
+                            newBase.coerceAtLeast(liveCfg.minPermittedBaseStake),
+                            liveCfg.minStake,
+                            liveCfg.maxStake
+                        )
+                        repository.saveCurrentCalculatedBaseStake(clamped)
+                        repository.saveLastAcceptedBalanceReference(verifiedNonZero)
+                        repository.setPendingGrowthRecalc(false)
+                        repository.setPendingDropRecalc(false)
+                        recalculatedBase = clamped
+                        repository.log(LogCategory.STRATEGY, "Pending balance growth recalculation applied post-recovery (+${StakeCalculator.formatStake(growthPct)}%): new base stake = ${StakeCalculator.formatStake(clamped)}, reference = ${StakeCalculator.formatStake(verifiedNonZero)}")
+                    } else if (repository.isPendingDropRecalc() || dropPct >= liveCfg.balanceDropRecalcPercentage) {
+                        val currentBase = repository.getCurrentCalculatedBaseStake()?.takeIf { it > 0.0 } ?: liveCfg.baseStake
+                        val proposedRaw = StakeCalculator.calculatePercentageBaseStake(verifiedNonZero, liveCfg.baseStakePercentage)
+                        val protectedStake = StakeCalculator.applyDownwardStakeProtection(
+                            calculatedStake = proposedRaw,
+                            currentBaseStake = currentBase,
+                            minPermittedBaseStake = liveCfg.minPermittedBaseStake,
+                            gameMinStake = liveCfg.minStake,
+                            gameMaxStake = liveCfg.maxStake
+                        )
+                        repository.saveCurrentCalculatedBaseStake(protectedStake)
+                        repository.saveLastAcceptedBalanceReference(verifiedNonZero)
+                        repository.setPendingGrowthRecalc(false)
+                        repository.setPendingDropRecalc(false)
+                        recalculatedBase = protectedStake
+                        repository.log(LogCategory.STRATEGY, "Pending balance drop recalculation applied post-recovery (-${StakeCalculator.formatStake(dropPct)}%): new protected base stake = ${StakeCalculator.formatStake(protectedStake)}, reference = ${StakeCalculator.formatStake(verifiedNonZero)}")
+                    }
+                    if (recalculatedBase != null && kotlin.math.abs(recalculatedBase - finalNextStake) > 0.001) {
+                        finalNextStake = recalculatedBase
+                        finalSavedAuth = repository.saveAuthoritativeProgression(
+                            currentStake = recalculatedBase,
+                            consecutiveLosses = result.consecutiveLosses,
+                            recoveryDeficit = result.recoveryDeficit
+                        )
+                        authoritativeProgressionVersion = finalSavedAuth.version
+                    }
                 }
             } else if (postOutcomeRecovery.isRecoveryActive) {
                 transitionRecoveryStage(RecoveryStageState.RECOVERY_ACTIVE)
@@ -5030,12 +5983,18 @@ class AutomationEngine(
                 transitionRecoveryStage(RecoveryStageState.NO_RECOVERY_REQUIRED)
             }
         }
+        val finalResult = if (kotlin.math.abs(finalNextStake - result.nextStake) > 0.001) {
+            result.copy(nextStake = finalNextStake)
+        } else {
+            result
+        }
+        val syncedEffectiveBase = resolveEffectiveBaseStake(liveCfg)
         activeSessionSnapshot?.let { snap ->
             val updated = snap.copy(
-                currentStake = result.nextStake,
-                consecutiveLosses = result.consecutiveLosses,
-                recoveryDeficit = result.recoveryDeficit,
-                baseStake = liveCfg.baseStake,
+                currentStake = finalResult.nextStake,
+                consecutiveLosses = finalResult.consecutiveLosses,
+                recoveryDeficit = finalResult.recoveryDeficit,
+                baseStake = syncedEffectiveBase,
                 afterLossMode = liveCfg.afterLoss,
                 addAmount = liveCfg.addAmount,
                 stopAfterLosses = liveCfg.stopAfterLosses,
@@ -5049,9 +6008,9 @@ class AutomationEngine(
         }
         _state.update {
             it.copy(
-                currentStake = result.nextStake,
-                consecutiveLosses = result.consecutiveLosses,
-                recoveryDeficit = result.recoveryDeficit,
+                currentStake = finalResult.nextStake,
+                consecutiveLosses = finalResult.consecutiveLosses,
+                recoveryDeficit = finalResult.recoveryDeficit,
                 afterLossMode = liveCfg.afterLoss,
                 continuousRecoveryEnabled = liveCfg.continuousRecoveryPinkAbove10x,
                 isContinuousRecoveryActive = activeContinuousRecoveryOwner != null,
@@ -5062,11 +6021,11 @@ class AutomationEngine(
         repository.log(
             LogCategory.STAKE,
             "PROGRESSION ${if (won) "WIN" else "LOSS"} mode=${betAfterLoss.name}",
-            "placed=${StakeCalculator.formatStake(bet.stake)} next=${StakeCalculator.formatStake(result.nextStake)} " +
-                "losses=${result.consecutiveLosses} deficit=${StakeCalculator.formatStake(result.recoveryDeficit)} " +
-                "add=${StakeCalculator.formatStake(betAddAmount)} stopAfter=$betStopAfterLosses v=${savedAuth.version}"
+            "placed=${StakeCalculator.formatStake(bet.stake)} next=${StakeCalculator.formatStake(finalResult.nextStake)} " +
+                "losses=${finalResult.consecutiveLosses} deficit=${StakeCalculator.formatStake(finalResult.recoveryDeficit)} " +
+                "add=${StakeCalculator.formatStake(betAddAmount)} stopAfter=$betStopAfterLosses v=${finalSavedAuth.version}"
         )
-        result
+        finalResult
     }
 
     private suspend fun settleWithoutCrashRead(
@@ -5139,6 +6098,17 @@ class AutomationEngine(
         }
         settledBetSignatures.add(bet.roundSignature)
         removePendingBet(bet.roundSignature)
+        if (won && (bet.roundEpochId == 0L || bet.roundEpochId >= roundEpochCounter)) {
+            val roundStillInFlight = latestMap.phase == GamePhase.IN_FLIGHT ||
+                latestMap.liveMultiplier != null ||
+                latestMap.cashOutButton != null
+            armPostCashOutRoundLock(
+                roundSignature = bet.roundSignature,
+                roundEpochId = bet.roundEpochId,
+                roundEndedNow = !roundStillInFlight,
+                isBettingOpenNow = (latestMap.phase == GamePhase.BETTING_OPEN && !roundStillInFlight && latestMap.cancelButton == null)
+            )
+        }
         val profit = if (won) {
             if (outcome.profitDelta > 0.0) outcome.profitDelta else bet.stake * (targetMult - 1.0)
         } else {
@@ -5261,7 +6231,7 @@ class AutomationEngine(
             !lower.contains("/login") && !lower.contains("/signin") &&
                 (gameId.isBlank() || gameId == "unknown" || lower.contains(gameId) || lower.contains(gameTitle.lowercase()))
         } ?: base?.fullGameUrl
-        val clampedBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+        val clampedBase = resolveEffectiveBaseStake(config)
         val auth = repository.getAuthoritativeProgression(clampedBase)
         val curUi = _state.value
         val snapStake = if (auth.version >= authoritativeProgressionVersion) auth.currentStake else curUi.currentStake
@@ -5284,7 +6254,7 @@ class AutomationEngine(
             lastRoundId = curUi.lastRoundId ?: base?.lastRoundId,
             bettingMode = config.bettingMode,
             activeStrategyName = curUi.activeStrategyName ?: base?.activeStrategyName,
-            baseStake = config.baseStake,
+            baseStake = clampedBase,
             currentStake = snapStake,
             consecutiveLosses = snapLosses,
             recoveryDeficit = snapDeficit,
@@ -5310,7 +6280,7 @@ class AutomationEngine(
         map: ScreenMap,
         eventTimeMs: Long
     ): GameSessionSnapshot {
-        val clampedBase = StakeCalculator.clampStake(config.baseStake, config.minStake, config.maxStake)
+        val clampedBase = resolveEffectiveBaseStake(config)
         val auth = repository.getAuthoritativeProgression(clampedBase)
         val curUi = _state.value
         val snapStake = if (auth.version >= authoritativeProgressionVersion) auth.currentStake else curUi.currentStake
@@ -5323,7 +6293,7 @@ class AutomationEngine(
             lastRoundId = curUi.lastRoundId ?: snap.lastRoundId,
             bettingMode = config.bettingMode,
             activeStrategyName = curUi.activeStrategyName ?: snap.activeStrategyName,
-            baseStake = config.baseStake,
+            baseStake = clampedBase,
             currentStake = snapStake,
             consecutiveLosses = snapLosses,
             recoveryDeficit = snapDeficit,

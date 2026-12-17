@@ -39,7 +39,7 @@ import kotlinx.coroutines.launch
         MultiplierRecord::class,
         TargetObservationCycleEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -103,6 +103,29 @@ abstract class BetManagerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN startingBalance REAL NOT NULL DEFAULT 5000.0"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN baseStakePercentage REAL NOT NULL DEFAULT 0.03"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN balanceGrowthRecalcPercentage REAL NOT NULL DEFAULT 20.0"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN balanceDropRecalcPercentage REAL NOT NULL DEFAULT 40.0"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN autoBalanceBaseStakeEnabled INTEGER NOT NULL DEFAULT 1"
+                )
+                db.execSQL(
+                    "ALTER TABLE strategy_configs ADD COLUMN minPermittedBaseStake REAL NOT NULL DEFAULT 1.0"
+                )
+            }
+        }
+
         fun getInstance(context: Context): BetManagerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -110,7 +133,7 @@ abstract class BetManagerDatabase : RoomDatabase() {
                     BetManagerDatabase::class.java,
                     "betmanager_db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .fallbackToDestructiveMigration()
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()

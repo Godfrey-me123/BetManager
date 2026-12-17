@@ -692,4 +692,43 @@ class GameExitAndAlarmTest {
         assertEquals(listOf(1.60), engine.state.value.recordedMultipliers)
         assertEquals("Aviator's prior low must not combine with JetX's single low crash", 0, platform.betClickedCount)
     }
+
+    @Test
+    fun postCashOutFlightRoundLockPreventsNewBetDuringFlight() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        startAndSync()
+
+        // Round 1: BETTING_OPEN -> bet placed.
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.currentFieldText = "20.00"
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertEquals(1, platform.betClickedCount)
+
+        // Round 1 enters IN_FLIGHT and bet cashes out successfully (balance increase or cashout marker).
+        platform.phase = GamePhase.IN_FLIGHT
+        platform.betAcceptedByGame = true
+        platform.balance = 1040.0 // win payout
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        // Multiplier continues increasing in flight (still IN_FLIGHT), but bet already cashed out.
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2500L))
+        assertEquals("No new bet allowed while plane remains in flight after cashout", 1, platform.betClickedCount)
+
+        // Round genuinely crashes and new BETTING_OPEN window opens -> new valid bet allowed.
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.50
+        platform.ribbonMultipliers = listOf(2.50, 2.10, 3.40)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(3500L))
+        assertEquals("New round opening after crash allows next bet", 2, platform.betClickedCount)
+    }
 }

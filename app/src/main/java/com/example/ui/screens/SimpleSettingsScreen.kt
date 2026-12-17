@@ -128,6 +128,24 @@ fun SimpleSettingsScreen(
     var timedCashOutSecondsText by remember {
         mutableStateOf(formatTimedSecondsInput(config.timedAutoCashOutSeconds))
     }
+    var autoBalanceBaseStakeEnabled by remember(config.autoBalanceBaseStakeEnabled) {
+        mutableStateOf(config.autoBalanceBaseStakeEnabled)
+    }
+    var startingBalanceText by remember(config.startingBalance) {
+        mutableStateOf(config.startingBalance.toString())
+    }
+    var baseStakePercentageText by remember(config.baseStakePercentage) {
+        mutableStateOf(config.baseStakePercentage.toString())
+    }
+    var growthRecalcPercentageText by remember(config.balanceGrowthRecalcPercentage) {
+        mutableStateOf(config.balanceGrowthRecalcPercentage.toString())
+    }
+    var dropRecalcPercentageText by remember(config.balanceDropRecalcPercentage) {
+        mutableStateOf(config.balanceDropRecalcPercentage.toString())
+    }
+    var minPermittedBaseStakeText by remember(config.minPermittedBaseStake) {
+        mutableStateOf(config.minPermittedBaseStake.toString())
+    }
     var dailyLossText by remember { mutableStateOf(config.dailyLossLimit.toString()) }
     var dailyProfitText by remember { mutableStateOf(config.dailyProfitTarget.toString()) }
     var balanceFloorText by remember { mutableStateOf(config.balanceFloor.toString()) }
@@ -183,6 +201,31 @@ fun SimpleSettingsScreen(
             gameAutoCashOutTargetText = config.gameAutoCashOutTarget.toString()
         }
     }
+    LaunchedEffect(config.startingBalance) {
+        if (startingBalanceText.toDoubleOrNull() != config.startingBalance) {
+            startingBalanceText = config.startingBalance.toString()
+        }
+    }
+    LaunchedEffect(config.baseStakePercentage) {
+        if (baseStakePercentageText.toDoubleOrNull() != config.baseStakePercentage) {
+            baseStakePercentageText = config.baseStakePercentage.toString()
+        }
+    }
+    LaunchedEffect(config.balanceGrowthRecalcPercentage) {
+        if (growthRecalcPercentageText.toDoubleOrNull() != config.balanceGrowthRecalcPercentage) {
+            growthRecalcPercentageText = config.balanceGrowthRecalcPercentage.toString()
+        }
+    }
+    LaunchedEffect(config.balanceDropRecalcPercentage) {
+        if (dropRecalcPercentageText.toDoubleOrNull() != config.balanceDropRecalcPercentage) {
+            dropRecalcPercentageText = config.balanceDropRecalcPercentage.toString()
+        }
+    }
+    LaunchedEffect(config.minPermittedBaseStake) {
+        if (minPermittedBaseStakeText.toDoubleOrNull() != config.minPermittedBaseStake) {
+            minPermittedBaseStakeText = config.minPermittedBaseStake.toString()
+        }
+    }
 
     fun handleSave() {
         val bStake = baseStakeText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: config.baseStake
@@ -196,6 +239,11 @@ fun SimpleSettingsScreen(
         val bFloor = balanceFloorText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.balanceFloor
         val hBeat = heartbeatText.toLongOrNull()?.coerceIn(2000L, 15000L) ?: config.scanHeartbeatMs
         val tol = toleranceText.toDoubleOrNull()?.coerceIn(0.01, 1.0) ?: config.stakeTolerance
+        val sBal = startingBalanceText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.startingBalance
+        val bStakePct = baseStakePercentageText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.baseStakePercentage
+        val gPct = growthRecalcPercentageText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.balanceGrowthRecalcPercentage
+        val dPct = dropRecalcPercentageText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.balanceDropRecalcPercentage
+        val mPermitted = minPermittedBaseStakeText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.minPermittedBaseStake
 
         val updated = config.copy(
             baseStake = bStake,
@@ -214,7 +262,13 @@ fun SimpleSettingsScreen(
             balanceFloor = bFloor,
             scanHeartbeatMs = hBeat,
             stakeTolerance = tol,
-            continuousRecoveryPinkAbove10x = selectedContinuousRecovery
+            continuousRecoveryPinkAbove10x = selectedContinuousRecovery,
+            startingBalance = sBal,
+            baseStakePercentage = bStakePct,
+            balanceGrowthRecalcPercentage = gPct,
+            balanceDropRecalcPercentage = dPct,
+            autoBalanceBaseStakeEnabled = autoBalanceBaseStakeEnabled,
+            minPermittedBaseStake = mPermitted
         ).syncProgressionFromLegacy()
         if (!isTimedSecondsValid) {
             timedCashOutSecondsText = formatTimedSecondsInput(tCashOutSeconds)
@@ -504,9 +558,108 @@ fun SimpleSettingsScreen(
                 }
             }
 
+            // 2. Balance-Based Staking
+            item {
+                SettingsSectionCard(title = "2. Balance-Based Staking") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        ) {
+                            Text(
+                                text = "Auto Balance-Based Base Stake",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (autoBalanceBaseStakeEnabled) {
+                                    "ON: Dynamically recalculates base stake from live balance"
+                                } else {
+                                    "OFF: Uses fixed base stake above"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (autoBalanceBaseStakeEnabled) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoBalanceBaseStakeEnabled,
+                            onCheckedChange = { autoBalanceBaseStakeEnabled = it },
+                            modifier = Modifier.testTag("auto_balance_stake_toggle")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = startingBalanceText,
+                        onValueChange = { startingBalanceText = it },
+                        label = { Text("Starting balance (TSh)") },
+                        supportingText = { Text("Recommended default: 5,000 TSh") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("starting_balance_input")
+                    )
+
+                    OutlinedTextField(
+                        value = baseStakePercentageText,
+                        onValueChange = { baseStakePercentageText = it },
+                        label = { Text("Base stake percentage (%)") },
+                        supportingText = { Text("Example: 0.03% on 5,000 TSh = 1.50 TSh") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("base_stake_percentage_input")
+                    )
+
+                    OutlinedTextField(
+                        value = growthRecalcPercentageText,
+                        onValueChange = { growthRecalcPercentageText = it },
+                        label = { Text("Balance growth recalculation threshold (%)") },
+                        supportingText = { Text("Recommended default: 20%") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("growth_recalc_percentage_input")
+                    )
+
+                    OutlinedTextField(
+                        value = dropRecalcPercentageText,
+                        onValueChange = { dropRecalcPercentageText = it },
+                        label = { Text("Balance drop recalculation threshold (%)") },
+                        supportingText = { Text("Recommended default: 40%") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("drop_recalc_percentage_input")
+                    )
+
+                    OutlinedTextField(
+                        value = minPermittedBaseStakeText,
+                        onValueChange = { minPermittedBaseStakeText = it },
+                        label = { Text("Minimum permitted base stake (TSh)") },
+                        supportingText = { Text("Downward recalculations are protected by 1 TSh max drop") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("min_permitted_base_stake_input")
+                    )
+                }
+            }
+
             // 4.3 When to bet
             item {
-                SettingsSectionCard(title = "2. When to Bet") {
+                SettingsSectionCard(title = "3. When to Bet") {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         val modes = listOf(
                             BettingMode.BET_EVERY_ROUND to "Bet every round",

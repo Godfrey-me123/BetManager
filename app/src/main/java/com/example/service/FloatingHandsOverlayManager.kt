@@ -1264,25 +1264,42 @@ class FloatingHandsOverlayManager(
         return out
     }
 
+    fun isPointOverAnyOverlay(x: Float, y: Float, marginPx: Int = 12): Boolean =
+        rectOverlapsPoint(excludedBounds(), x, y, marginPx)
+
     private fun shortStakeAmount(stakeText: String): String {
         val raw = stakeText.trim().substringBefore(' ')
         if (raw.isBlank() || raw == "--") return ""
         return if (raw.endsWith(".00")) raw.removeSuffix(".00") else raw
     }
 
-    private companion object {
+    companion object {
+        fun rectOverlapsPoint(
+            boundsList: List<RectBounds>,
+            x: Float,
+            y: Float,
+            marginPx: Int = 12
+        ): Boolean {
+            val xi = x.toInt()
+            val yi = y.toInt()
+            return boundsList.any { b ->
+                xi in (b.left - marginPx)..(b.right + marginPx) &&
+                    yi in (b.top - marginPx)..(b.bottom + marginPx)
+            }
+        }
+
         // Flat, soft light-grey palette (no pure white / black, no gradients).
-        val C_PANEL = 0xF2EEEFF1.toInt()
-        val C_SOFT = 0xFFE1E3E6.toInt()
-        val C_BORDER = 0xFFC2C6CC.toInt()
-        val C_INK = 0xFF2D3138.toInt()
-        val C_INK_SOFT = 0xFF626975.toInt()
-        val C_GREEN = 0xFF4A8B6E.toInt()
-        val C_GREEN_SOFT = 0xFFD8E6DE.toInt()
-        val C_GREEN_DARK = 0xFF2F6650.toInt()
-        val C_AMBER = 0xFFB07F2E.toInt()
-        val C_RED_SOFT = 0xFFEBD3D0.toInt()
-        val C_RED_DARK = 0xFFB0524A.toInt()
-        val C_GREY_DARK = 0xFF7B828C.toInt()
+        private val C_PANEL = 0xF2EEEFF1.toInt()
+        private val C_SOFT = 0xFFE1E3E6.toInt()
+        private val C_BORDER = 0xFFC2C6CC.toInt()
+        private val C_INK = 0xFF2D3138.toInt()
+        private val C_INK_SOFT = 0xFF626975.toInt()
+        private val C_GREEN = 0xFF4A8B6E.toInt()
+        private val C_GREEN_SOFT = 0xFFD8E6DE.toInt()
+        private val C_GREEN_DARK = 0xFF2F6650.toInt()
+        private val C_AMBER = 0xFFB07F2E.toInt()
+        private val C_RED_SOFT = 0xFFEBD3D0.toInt()
+        private val C_RED_DARK = 0xFFB0524A.toInt()
+        private val C_GREY_DARK = 0xFF7B828C.toInt()
     }
 }

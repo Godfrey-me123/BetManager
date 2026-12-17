@@ -128,6 +128,9 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     betHandDim = passThrough && (betActive || !cashActive),
                     cashOutHandDim = passThrough && cashActive
                 )
+            },
+            isPointOverOverlay = { x, y ->
+                overlayManager?.isPointOverAnyOverlay(x, y) == true
             }
         )
         driver = AutoTouchDriver(platform)
@@ -574,7 +577,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {
         recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onInterrupt", "exited=$exited")
         if (::engine.isInitialized) {
-            engine.pauseForAccessibilityInterruption("accessibility interrupted", detached = false)
+            engine.onAccessibilityInterrupt("accessibility interrupted")
         }
     }
 

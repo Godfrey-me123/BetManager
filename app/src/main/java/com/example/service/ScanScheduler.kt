@@ -56,15 +56,23 @@ class ScanScheduler(
         preferredCashOutPanelBoundsProvider: (() -> RectBounds?)? = null,
         activeRecoveryProvider: (() -> Boolean)? = null,
         recoveryIntervalMs: Long = 750L,
+        missingGameProvider: (() -> Boolean)? = null,
+        missingGameIntervalMs: Long = 5000L,
         onHeartbeatScan: suspend (ScreenMap) -> Unit
     ) {
         stopHeartbeat()
         val effectiveInterval = intervalMs.coerceAtLeast(1500L)
         val fastRecoveryInterval = recoveryIntervalMs.coerceAtLeast(300L)
+        val missingSlowInterval = missingGameIntervalMs.coerceAtLeast(3000L)
         heartbeatJob = scope.launch {
             while (isActive) {
                 val recovering = activeRecoveryProvider?.invoke() == true
-                val waitMs = if (recovering) minOf(effectiveInterval, fastRecoveryInterval) else effectiveInterval
+                val gameMissing = missingGameProvider?.invoke() == true
+                val waitMs = when {
+                    recovering -> minOf(effectiveInterval, fastRecoveryInterval)
+                    gameMissing -> maxOf(effectiveInterval, missingSlowInterval)
+                    else -> effectiveInterval
+                }
                 delay(waitMs)
                 val map = runScan(
                     reason = ScanReason.HEARTBEAT_S4,

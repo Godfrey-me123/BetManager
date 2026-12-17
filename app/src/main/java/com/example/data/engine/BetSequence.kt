@@ -138,7 +138,8 @@ class BetSequence(
         sessionPackage: String = "",
         sessionGeneration: Long = 0L,
         preparedAutoCashOutState: com.example.service.SwitchState? = null,
-        preparedAutoCashOutTarget: Double? = null
+        preparedAutoCashOutTarget: Double? = null,
+        isRoundTransitionLocked: Boolean = false
     ): BetAttemptResult {
         val detectedAtMs = if (signalDetectedAtMs >= 0L) signalDetectedAtMs else timeProvider()
         val qualifiedAtMs = if (signalQualifiedAtMs >= 0L) signalQualifiedAtMs else detectedAtMs
@@ -180,6 +181,9 @@ class BetSequence(
         if (hasActiveBet || handLockedForRound) {
             return abort(stake, "Bet already active for this round", LogCategory.SKIP, timings = currentTimings())
         }
+        if (isRoundTransitionLocked) {
+            return abort(stake, "Round transition lock active — waiting for confirmed new round", LogCategory.SKIP, timings = currentTimings())
+        }
         if (stake <= 0.0) {
             return abort(stake, "Invalid stake amount", LogCategory.ERROR, timings = currentTimings())
         }
@@ -218,6 +222,9 @@ class BetSequence(
         }
         if (scan.phase != GamePhase.BETTING_OPEN) {
             return abort(stake, "Betting window closed before execution (${scan.phase.name})", LogCategory.SKIP, timings = currentTimings())
+        }
+        if (scan.liveMultiplier != null || scan.cashOutButton != null || scan.cancelButton != null) {
+            return abort(stake, "Flight or active bet indicator present — blocking Bet tap", LogCategory.SKIP, timings = currentTimings())
         }
 
         val initialBetButton = scan.betButton
@@ -365,6 +372,9 @@ class BetSequence(
                 }
                 if (retryScan.phase != GamePhase.BETTING_OPEN) {
                     return abort(targetStake, "Betting window closed during stake re-sync (${retryScan.phase.name})", LogCategory.SKIP, timings = currentTimings())
+                }
+                if (retryScan.liveMultiplier != null || retryScan.cashOutButton != null || retryScan.cancelButton != null) {
+                    return abort(targetStake, "Flight or active bet indicator appeared during stake re-sync", LogCategory.SKIP, timings = currentTimings())
                 }
                 activeScan = retryScan
                 activeStakeField = retryScan.stakeField
@@ -732,6 +742,31 @@ class BetSequence(
             actionType = com.example.service.TouchActionType.BET_TAP,
             knownScreen = verifiedScreenForTap
         )
+        if (tapResult.outcome == com.example.service.ClickOutcome.UNCERTAIN_TIMEOUT) {
+            betTapDispatchedAtMs = timeProvider()
+            onTapDispatched?.invoke()
+            if (currentRecoveryState.isRecoveryActive) {
+                recoveryStageCallback?.invoke(RecoveryStageState.OUTCOME_PENDING_VERIFICATION)
+            }
+            onLog(
+                LogCategory.BET,
+                "Bet tap callback timed out — treating as uncertain",
+                "Round locked against retry (${tapResult.reason})"
+            )
+            return BetAttemptResult(
+                placed = false,
+                confirmed = false,
+                stakeWanted = targetStake,
+                stakeReadBack = freshStakeReadBack,
+                reason = tapResult.reason,
+                usingHandIndex = usingHandIndex,
+                verifiedAutoCashOutState = verifiedAutoCashOutState,
+                verifiedAutoCashOutTarget = verifiedAutoCashOutTarget,
+                tapDispatched = true,
+                timings = currentTimings(),
+                operationOrder = lastOperationOrder.toList()
+            )
+        }
         if (!tapResult.isProceedable) {
             if (currentRecoveryState.isRecoveryActive) {
                 recoveryStageCallback?.invoke(RecoveryStageState.RECOVERY_ACTIVE)
@@ -982,11 +1017,19 @@ class BetSequence(
         )
         driver.lastScreenContext = settledScan
 
-        if (settledScan.phase != GamePhase.BETTING_OPEN) {
+        if (settledScan.phase != GamePhase.BETTING_OPEN ||
+            settledScan.liveMultiplier != null ||
+            settledScan.cashOutButton != null ||
+            settledScan.cancelButton != null
+        ) {
             return SettleVerifyOutcome(
                 abortResult = abort(
                     targetStake,
-                    "Phase closed before Bet tap (${settledScan.phase.name})",
+                    if (settledScan.phase != GamePhase.BETTING_OPEN) {
+                        "Phase closed before Bet tap (${settledScan.phase.name})"
+                    } else {
+                        "Flight or active bet indicator appeared after settle"
+                    },
                     LogCategory.SKIP,
                     stakeReadText,
                     dismissImeIfOpened = touchTapUsedForStake,
@@ -1113,7 +1156,7 @@ class BetSequence(
                 break
             }
             var stageOutInFlight = confirmScan.phase == GamePhase.IN_FLIGHT
-            if (stageOutInFlight && poll >= 2 && skipOcrThisPoll) {
+            if (stageOutInFlight && skipOcrThisPoll) {
                 confirmScan = scheduler.runScan(
                     reason = ScanReason.CONFIRM_S3,
                     preferredBetPanelBounds = preferredBetBounds,
@@ -1128,7 +1171,7 @@ class BetSequence(
                 }
                 stageOutInFlight = confirmScan.phase == GamePhase.IN_FLIGHT
             }
-            if (stageOutInFlight && poll >= 2) {
+            if (stageOutInFlight) {
                 timedOutStageOut = true
                 break
             }

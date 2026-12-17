@@ -201,7 +201,13 @@ data class StrategyConfig(
     val queueBetDuringFlight: Boolean = false,
     val continuousRecoveryPinkAbove10x: Boolean = false,
     val timedAutoCashOutEnabled: Boolean = false,
-    val timedAutoCashOutSeconds: Double = 6.0
+    val timedAutoCashOutSeconds: Double = 6.0,
+    val startingBalance: Double = 5000.0,
+    val baseStakePercentage: Double = 0.03,
+    val balanceGrowthRecalcPercentage: Double = 20.0,
+    val balanceDropRecalcPercentage: Double = 40.0,
+    val autoBalanceBaseStakeEnabled: Boolean = true,
+    val minPermittedBaseStake: Double = 1.0
 ) {
     /**
      * SINGLE SOURCE OF TRUTH: [afterLoss] + [addAmount] decide the stake progression.
@@ -222,13 +228,23 @@ data class StrategyConfig(
             .takeIf { it.isFinite() && it >= 0.5 }
             ?.coerceAtMost(300.0)
             ?: 6.0
+        val safeStartingBal = startingBalance.takeIf { it.isFinite() && it > 0.0 } ?: 5000.0
+        val safeBaseStakePct = baseStakePercentage.takeIf { it.isFinite() && it > 0.0 } ?: 0.03
+        val safeGrowthPct = balanceGrowthRecalcPercentage.takeIf { it.isFinite() && it > 0.0 } ?: 20.0
+        val safeDropPct = balanceDropRecalcPercentage.takeIf { it.isFinite() && it > 0.0 } ?: 40.0
+        val safeMinPermitted = minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
         return copy(
             lossProgressionEnabled = afterLoss != AfterLossMode.KEEP,
             lossProgressionMode = syncedMode,
             lossProgressionAddAmount = addAmount.coerceAtLeast(0.0),
             isMartingaleEnabled = afterLoss != AfterLossMode.KEEP,
             targetMultiplier = cashOutTarget.coerceAtLeast(1.01),
-            timedAutoCashOutSeconds = safeTimedSeconds
+            timedAutoCashOutSeconds = safeTimedSeconds,
+            startingBalance = safeStartingBal,
+            baseStakePercentage = safeBaseStakePct,
+            balanceGrowthRecalcPercentage = safeGrowthPct,
+            balanceDropRecalcPercentage = safeDropPct,
+            minPermittedBaseStake = safeMinPermitted
         )
     }
 
