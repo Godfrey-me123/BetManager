@@ -148,13 +148,22 @@ data class ScreenMap(
     val autoCashOutTargetSource: String = "ACCESSIBILITY",
     val ocrEvidence: com.example.service.ocr.OcrEvidenceSummary? = null,
     val exitControlTargets: List<UiTarget> = emptyList(),
-    val viewportBounds: RectBounds? = null
+    val viewportBounds: RectBounds? = null,
+    val activeTab: ActiveTabState = ActiveTabState.UNKNOWN,
+    val autoBetSwitchTarget: UiTarget? = null,
+    val excludedOverlayBounds: List<RectBounds> = emptyList(),
+    val occludedControls: Set<ControlId> = emptySet(),
+    val autoCashOutConfidence: Float = 1f,
+    val lowConfidenceAutoCashOut: Boolean = false,
+    val treeEmpty: Boolean = false
 ) {
     val gameWindowFound: Boolean
         get() = packageName.isNotBlank() &&
             (betButton != null || cancelButton != null || cashOutButton != null ||
                 stakeField != null || liveMultiplier != null ||
-                ribbonMultipliers.isNotEmpty() || phase != GamePhase.UNKNOWN)
+                ribbonMultipliers.isNotEmpty() || phase != GamePhase.UNKNOWN ||
+                autoCashOutSwitchTarget != null || autoCashOutTargetField != null ||
+                (autoTabButton != null && betTabButton != null))
 
     fun isStale(nowMs: Long, maxAgeMs: Long = 5000L): Boolean =
         (nowMs - timestampMs) > maxAgeMs

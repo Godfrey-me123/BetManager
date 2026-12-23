@@ -23,10 +23,13 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Info
+import com.example.service.SwitchState
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -419,6 +422,154 @@ fun SimpleHomeScreen(
                                 modifier = Modifier.testTag("never_sleep_toggle")
                             )
                         }
+                    }
+                }
+            }
+
+            // Game Auto Cash Out Status & Verification Card
+            item {
+                val acoState = engineState.gameAutoCashOutState
+                val acoStatus = engineState.gameAutoCashOutStatus
+                val isReady = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.READY ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TARGET_VERIFIED
+                val isFailed = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.VERIFICATION_FAILED ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.VERIFY_MISMATCH ||
+                    acoState == SwitchState.OFF
+                val isAttention = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.NEEDS_CALIBRATION ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.CONFIGURING ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TAB_NOT_ACTIVE ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.OVERLAY_OCCLUDED ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TREE_EMPTY ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SCAN_LOW_CONFIDENCE ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SCAN_REQUIRED ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SWITCH_ENABLED ||
+                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.ENABLED
+                val bannerBg = when {
+                    isFailed -> CoralDanger.copy(alpha = 0.14f)
+                    isReady -> EmeraldPrimary.copy(alpha = 0.14f)
+                    isAttention -> GoldAccent.copy(alpha = 0.14f)
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                }
+                val borderColor = when {
+                    isFailed -> CoralDanger
+                    isReady -> EmeraldPrimary
+                    isAttention -> GoldAccent
+                    else -> MaterialTheme.colorScheme.outline
+                }
+                val iconVector = when {
+                    isFailed -> Icons.Filled.Warning
+                    isReady -> Icons.Filled.CheckCircle
+                    else -> Icons.Outlined.Info
+                }
+                val iconTint = when {
+                    isFailed -> CoralDanger
+                    isReady -> EmeraldPrimary
+                    isAttention -> GoldAccent
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                val stateLabel = when (acoState) {
+                    SwitchState.ON -> "ON"
+                    SwitchState.OFF -> "OFF"
+                    SwitchState.UNREADABLE -> "Not Detected"
+                }
+                val reqTargetText = if (config.gameAutoCashOutEnabled) {
+                    "${com.example.data.engine.AutoCashOutEnforcer.formatTarget(config.gameAutoCashOutTarget)}x"
+                } else {
+                    "Off in settings"
+                }
+                val verifiedVal = engineState.gameAutoCashOutVerifiedTarget ?: engineState.gameAutoCashOutTarget
+                val actualTargetText = verifiedVal?.let {
+                    "${com.example.data.engine.AutoCashOutEnforcer.formatTarget(it)}x"
+                } ?: "—"
+                val resultText = engineState.gameAutoCashOutWarning
+                    ?: engineState.gameAutoCashOutMessage
+                    ?: when {
+                        acoState == SwitchState.OFF -> "Game Auto Cash Out switch is OFF in the game."
+                        acoState == SwitchState.ON -> "Game Auto Cash Out is ON."
+                        else -> "Ensure the game betting panel is visible."
+                    }
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = bannerBg),
+                    border = BorderStroke(1.5.dp, borderColor),
+                    modifier = Modifier.fillMaxWidth().testTag("auto_cash_out_warning_banner")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = iconVector,
+                                contentDescription = "Auto Cash Out Status",
+                                tint = iconTint,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "GAME AUTO CASH OUT • ${engineState.gameName.ifBlank { "Game" }}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = iconTint
+                                )
+                                Text(
+                                    text = "Status: ${acoStatus.displayLabel.uppercase()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Switch State",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "$stateLabel (${engineState.gameAutoCashOutSource})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "Requested",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = reqTargetText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = "Verified",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = actualTargetText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = iconTint
+                                )
+                            }
+                        }
+                        Text(
+                            text = resultText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isFailed) CoralDanger else MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
             }

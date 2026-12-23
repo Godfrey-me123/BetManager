@@ -392,7 +392,7 @@ class PostCashOutRoundLockTest {
     @Test
     fun scenarioC_recoveryStakeCalculatedDuringFlight_preservedWithoutNewBet() = runBlocking {
         // Active recovery with 2 losses, deficit = 60.0 -> currentStake = 40.0, resetAfterWin = true.
-        // Bet 40.0 at 1.50x cashout yields +20.0 profit (< 60.0 deficit), leaving deficit = 40.0 -> recovery stays active!
+        // Win resets deficit and returns to base stake 20.0.
         repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 2, recoveryDeficit = 60.0)
         startClean(
             StrategyConfig(
@@ -419,20 +419,20 @@ class PostCashOutRoundLockTest {
         platform.liveMultiplier = 1.50
         platform.betAcceptedByGame = false
         platform.cashedOutMultiplier = 1.50
-        platform.winBannerAmount = 60.0 // +20 net profit -> remaining deficit = 60 - 20 = 40.0
+        platform.winBannerAmount = 60.0 // resetAfterWin = true resets deficit to 0 and stake to base 20.0
         platform.balance = 1020.0
         engine.handleScreenEvent(platform.buildMap(2000L))
 
         val authDuringFlight = repository.getAuthoritativeProgression(20.0)
-        assertEquals(40.0, authDuringFlight.recoveryDeficit, 0.01)
-        assertTrue(authDuringFlight.currentStake > 20.0)
+        assertEquals(0.0, authDuringFlight.recoveryDeficit, 0.01)
+        assertEquals(20.0, authDuringFlight.currentStake, 0.01)
         assertEquals(authDuringFlight.currentStake, engine.state.value.currentStake, 0.01)
         assertEquals("Stake field must NOT be edited when game prevents editing in flight", 0, platform.setTextAttemptCount)
         assertEquals("No second bet may be placed during remaining flight", 1, platform.betClickCount)
         assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
 
         // When game DOES permit safe pre-editing during flight, stake is pre-edited without betting
-        platform.currentFieldText = "10.00" // force mismatch to verify safe pre-edit runs
+        platform.currentFieldText = "40.00" // force mismatch to verify safe pre-edit runs
         platform.stakeEditableInFlight = true
         platform.exposeEnabledBetButtonDuringFlight = true
         val preEditDone = CountDownLatch(1)

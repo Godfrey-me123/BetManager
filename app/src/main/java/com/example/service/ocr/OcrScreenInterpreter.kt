@@ -9,7 +9,8 @@ data class OcrPlatformProfile(
     val id: String,
     /** Fraction of frame height (from top) in which balance is searched when no "Balance" label exists. */
     val balanceBandFraction: Float = 0.22f,
-    val minOcrConfidence: Float = 0.55f
+    val minOcrConfidence: Float = 0.55f,
+    val minAcoConfidence: Float = 0.72f
 ) {
     companion object {
         val BETPAWA = OcrPlatformProfile("betpawa")
@@ -33,24 +34,61 @@ data class OcrPlatformProfile(
  */
 object OcrScreenInterpreter {
 
-    private val GAME_ANCHORS = listOf("flew away", "auto cash", "auto-cash", "cash out", "cashout", "next round", "place your bet", "aviator")
+    private val GAME_ANCHORS = listOf(
+        "flew away", "auto cash", "auto-cash", "auto bet", "autobet",
+        "cash out", "cashout", "next round", "place your bet", "aviator"
+    )
+    private val OVERLAY_KEYWORDS = listOf(
+        "betmanager", "game aco", "timed cashout", "drag cash", "cont. rec", "full screen"
+    )
 
     fun interpret(
         frame: OcrFrame,
-        profile: OcrPlatformProfile = OcrPlatformProfile.GENERIC
+        profile: OcrPlatformProfile = OcrPlatformProfile.GENERIC,
+        calibratedRois: Map<com.example.service.ControlId, com.example.service.NormalizedRoi> = emptyMap()
     ): OcrReading {
-        val lines = frame.lines
-            .filter { it.confidence >= profile.minOcrConfidence }
+        val nonOverlayLines = frame.lines
             .filter { l -> frame.excludedRegions.none { it.overlaps(l.bounds) } }
-            .filter { !it.text.contains("betmanager", ignoreCase = true) }
-        if (lines.isEmpty()) return OcrReading()
+            .filter { l ->
+                val lower = l.text.lowercase()
+                OVERLAY_KEYWORDS.none { lower.contains(it) }
+            }
+        val lines = nonOverlayLines.filter { it.confidence >= profile.minOcrConfidence }
+
+        val viewport = if (frame.width > 0 && frame.height > 0) {
+            RectBounds(0, 0, frame.width, frame.height)
+        } else null
+
+        // Check calibrated ROIs against excluded overlay regions even when text is covered
+        val occluded = linkedSetOf<com.example.service.ControlId>()
+        if (viewport != null && frame.excludedRegions.isNotEmpty()) {
+            for ((cid, roi) in calibratedRois) {
+                val b = roi.toScreenBounds(viewport) ?: continue
+                if (com.example.service.TargetSpecResolver.isOverlayOccluding(b, frame.excludedRegions)) {
+                    occluded += cid
+                }
+            }
+        }
+
+        if (lines.isEmpty()) {
+            return OcrReading(occludedControls = occluded)
+        }
 
         val detectedExitControls = detectOcrExitControls(lines, frame)
 
+        // 0. Check Bet/Auto tab pair even before anchor check so an Auto-tab-only crop counts as a game panel
+        val (rawBetTab, rawAutoTab) = detectTabPair(lines)
+        val hasTabPair = rawBetTab != null && rawAutoTab != null
+
         // 1. Game region from anchors
-        val anchors = lines.filter { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } || isMultiplierLabel(l) }
-        if (anchors.none { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } }) {
-            return OcrReading(exitControls = detectedExitControls)
+        val anchors = lines.filter { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } || isMultiplierLabel(l) }.toMutableList()
+        if (hasTabPair) {
+            anchors += rawBetTab!!
+            anchors += rawAutoTab!!
+        }
+        val hasStrongAnchor = hasTabPair || anchors.any { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } }
+        if (!hasStrongAnchor) {
+            return OcrReading(exitControls = detectedExitControls, occludedControls = occluded)
         }
         val region = RectBounds(
             left = 0,
@@ -59,6 +97,7 @@ object OcrScreenInterpreter {
             bottom = (anchors.maxOf { it.bounds.bottom } + frame.height / 20).coerceAtMost(frame.height)
         )
         val inGame = lines.filter { region.overlaps(it.bounds) }
+        val inGameAllConf = nonOverlayLines.filter { region.overlaps(it.bounds) }
 
         // 2. Multipliers: ribbon (history row) vs live (large, isolated)
         val mults = inGame.filter { isMultiplierLabel(it) }
@@ -66,10 +105,8 @@ object OcrScreenInterpreter {
         val ribbonIds = ribbonRow.toSet()
         val ribbonValues = ribbonRow.sortedBy { it.bounds.left }
             .mapNotNull { OcrNumberParser.parseMultiplierLabel(it.text) }
-        val acoLabel = inGame.firstOrNull {
-            val norm = it.text.lowercase().replace(Regex("[\\s_-]+"), "")
-            norm.contains("autocash") && !norm.contains("autobet")
-        }
+        val acoLabel = inGameAllConf.firstOrNull { isAutoCashOutLabel(it.text) }
+        val autoBetLabel = inGame.firstOrNull { isAutoBetLabel(it.text) }
         val candidates = mults.filter { it !in ribbonIds && (acoLabel == null || !sameRow(it, acoLabel)) }
         val medianRibbonH = ribbonRow.map { it.height }.sorted().let { if (it.isEmpty()) 0 else it[it.size / 2] }
         val minHeight = maxOf(frame.height * 0.035f, medianRibbonH * 1.6f)
@@ -98,39 +135,239 @@ object OcrScreenInterpreter {
         // 3. Balance
         val (balance, currency) = readBalance(lines, frame, profile)
 
-        // 4. Auto Cash Out
+        // 4. Tabs (Bet / Auto) and Active Tab state
+        val betTabTarget = rawBetTab?.let {
+            Evidence(
+                value = com.example.service.UiTarget(
+                    nodeId = "ocr_tab_bet",
+                    bounds = it.bounds,
+                    text = it.text.trim(),
+                    contentDescription = "OCR Bet tab",
+                    viewId = "ocr_tab_bet",
+                    className = "OcrTab",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                source = EvidenceSource.OCR,
+                atMs = frame.capturedAtMs,
+                confidence = it.confidence
+            )
+        }
+        val autoTabTarget = rawAutoTab?.let {
+            Evidence(
+                value = com.example.service.UiTarget(
+                    nodeId = "ocr_tab_auto",
+                    bounds = it.bounds,
+                    text = it.text.trim(),
+                    contentDescription = "OCR Auto tab",
+                    viewId = "ocr_tab_auto",
+                    className = "OcrTab",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                source = EvidenceSource.OCR,
+                atMs = frame.capturedAtMs,
+                confidence = it.confidence
+            )
+        }
+        if (rawBetTab != null && com.example.service.TargetSpecResolver.isOverlayOccluding(rawBetTab.bounds, frame.excludedRegions)) {
+            occluded += com.example.service.ControlId.TAB_BET
+        }
+        if (rawAutoTab != null && com.example.service.TargetSpecResolver.isOverlayOccluding(rawAutoTab.bounds, frame.excludedRegions)) {
+            occluded += com.example.service.ControlId.TAB_AUTO
+        }
+
+        var activeTabEv: Evidence<com.example.service.ActiveTabState>? = null
+        if (rawBetTab != null && rawAutoTab != null) {
+            val visualTab = if (frame.pixels != null) {
+                val bPx = frame.pixels.region(rawBetTab.bounds)
+                val aPx = frame.pixels.region(rawAutoTab.bounds)
+                if (bPx != null && aPx != null) SwitchVisualAnalyzer.detectActiveTab(bPx, aPx)
+                else com.example.service.ActiveTabState.UNKNOWN
+            } else {
+                com.example.service.ActiveTabState.UNKNOWN
+            }
+            val inferredTab = when {
+                visualTab != com.example.service.ActiveTabState.UNKNOWN -> visualTab
+                acoLabel != null || autoBetLabel != null -> com.example.service.ActiveTabState.AUTO
+                else -> com.example.service.ActiveTabState.BET
+            }
+            activeTabEv = Evidence(
+                value = inferredTab,
+                source = EvidenceSource.OCR,
+                atMs = frame.capturedAtMs,
+                confidence = if (visualTab != com.example.service.ActiveTabState.UNKNOWN) 0.90f else 0.80f
+            )
+        } else if (acoLabel != null || autoBetLabel != null) {
+            activeTabEv = Evidence(
+                value = com.example.service.ActiveTabState.AUTO,
+                source = EvidenceSource.OCR,
+                atMs = frame.capturedAtMs,
+                confidence = 0.82f
+            )
+        }
+
+        // 4b. Auto Bet switch target (optional control in Auto tab)
+        var autoBetSwitchEv: Evidence<com.example.service.UiTarget>? = null
+        if (autoBetLabel != null) {
+            val row = inGame.filter { it !== autoBetLabel && sameRow(it, autoBetLabel) && it.bounds.left > autoBetLabel.bounds.right }
+            val swBounds = computeSwitchBounds(autoBetLabel, row, frame.width)
+            if (!swBounds.isEmpty) {
+                if (com.example.service.TargetSpecResolver.isOverlayOccluding(swBounds, frame.excludedRegions)) {
+                    occluded += com.example.service.ControlId.TOGGLE_AUTO_BET
+                }
+                autoBetSwitchEv = Evidence(
+                    value = com.example.service.UiTarget(
+                        nodeId = "ocr_aco_autobet_switch",
+                        bounds = swBounds,
+                        text = "Auto Bet",
+                        contentDescription = "OCR Auto Bet switch",
+                        viewId = "ocr_toggle_auto_bet",
+                        className = "OcrSwitch",
+                        isClickable = true,
+                        isEnabled = true,
+                        isVisible = true,
+                        isCheckable = true
+                    ),
+                    source = EvidenceSource.OCR,
+                    atMs = frame.capturedAtMs,
+                    confidence = autoBetLabel.confidence
+                )
+            }
+        }
+
+        // 4c. Auto Cash Out switch, target field, confidence & overlay occlusion
         var acoState: Evidence<SwitchState>? = null
         var acoTarget: Evidence<Double>? = null
+        var acoSwitchTargetEv: Evidence<com.example.service.UiTarget>? = null
+        var acoTargetFieldEv: Evidence<com.example.service.UiTarget>? = null
+        var acoConfidence = 0f
+        var acoLowConfidence = false
+
         if (acoLabel != null) {
-            val row = inGame.filter { it !== acoLabel && sameRow(it, acoLabel) }
+            val rowAllConf = inGameAllConf.filter { it !== acoLabel && sameRow(it, acoLabel) }
+            val row = rowAllConf.filter { it.confidence >= profile.minOcrConfidence }
+            val rightItems = row.filter { it.bounds.left > acoLabel.bounds.right }.sortedBy { it.bounds.left }
             val textState = row.firstOrNull { it.text.trim().lowercase() in setOf("on", "off") }
+            val targetPair = rowAllConf
+                .filter { it.bounds.left >= acoLabel.bounds.left }
+                .mapNotNull { l -> OcrNumberParser.parseTargetValue(l.text)?.let { l to it } }
+                .firstOrNull()
+
+            // Determine switch ROI strictly between the label and the target field (if present)
+            val rightBoundForSwitch = targetPair?.first?.bounds?.left ?: rightItems.firstOrNull { it !== textState }?.bounds?.left
+            val switchBounds = textState?.bounds ?: computeSwitchBounds(
+                label = acoLabel,
+                rightRow = rightItems,
+                frameWidth = frame.width,
+                hardRightLimit = rightBoundForSwitch
+            )
+
+            // Flag overlay occlusion on expected switch/target areas even if pixels/text are hidden
+            if (!switchBounds.isEmpty && com.example.service.TargetSpecResolver.isOverlayOccluding(switchBounds, frame.excludedRegions)) {
+                occluded += com.example.service.ControlId.TOGGLE_AUTO_CASH_OUT
+            }
+            val expectedInputArea = targetPair?.first?.bounds ?: if (!switchBounds.isEmpty) {
+                RectBounds(
+                    left = (switchBounds.right + 8).coerceAtMost(frame.width - 1),
+                    top = acoLabel.bounds.top - acoLabel.height / 4,
+                    right = (switchBounds.right + maxOf(acoLabel.height * 4, 140)).coerceAtMost(frame.width),
+                    bottom = acoLabel.bounds.bottom + acoLabel.height / 4
+                )
+            } else {
+                RectBounds(0, 0, 0, 0)
+            }
+            if (!expectedInputArea.isEmpty && com.example.service.TargetSpecResolver.isOverlayOccluding(expectedInputArea, frame.excludedRegions)) {
+                occluded += com.example.service.ControlId.INPUT_ACO_VALUE
+            }
+
+            if (acoLabel.confidence < profile.minAcoConfidence) {
+                acoLowConfidence = true
+                acoConfidence = acoLabel.confidence
+            }
+
+            var resolvedSwitchBounds = switchBounds
             if (textState != null) {
                 val st = if (textState.text.trim().equals("on", true)) SwitchState.ON else SwitchState.OFF
                 acoState = Evidence(st, EvidenceSource.OCR, frame.capturedAtMs, textState.confidence)
-            } else if (frame.pixels != null) {
-                val rawRight = row.filter { it.bounds.left > acoLabel.bounds.right }.minOfOrNull { it.bounds.left } ?: frame.width
-                val maxSpan = maxOf(acoLabel.height * 5, 160)
-                val rightLimit = if (rawRight > acoLabel.bounds.right + 20) minOf(rawRight, acoLabel.bounds.right + maxSpan) else rawRight
-                val area = RectBounds(
-                    left = acoLabel.bounds.right + 6,
-                    top = acoLabel.bounds.top - acoLabel.height / 3,
-                    right = rightLimit,
-                    bottom = acoLabel.bounds.bottom + acoLabel.height / 3
-                )
-                if (!area.isEmpty) {
-                    frame.pixels.region(area)?.let { px ->
-                        val r = SwitchVisualAnalyzer.analyse(px)
-                        if (r.state != SwitchState.UNREADABLE) {
-                            acoState = Evidence(r.state, EvidenceSource.OCR, frame.capturedAtMs, minOf(0.95f, 0.55f + r.confidence * 0.5f))
-                        }
+                acoConfidence = maxOf(acoConfidence, textState.confidence)
+                if (textState.confidence < profile.minAcoConfidence) acoLowConfidence = true
+            } else if (frame.pixels != null && !switchBounds.isEmpty && com.example.service.ControlId.TOGGLE_AUTO_CASH_OUT !in occluded) {
+                frame.pixels.region(switchBounds)?.let { px ->
+                    val r = SwitchVisualAnalyzer.analyse(px)
+                    r.tightScreenBounds(switchBounds)?.let { tight ->
+                        resolvedSwitchBounds = tight
+                    }
+                    if (r.state != SwitchState.UNREADABLE) {
+                        val visualConf = minOf(0.96f, 0.68f + r.confidence * 0.45f)
+                        acoState = Evidence(r.state, EvidenceSource.OCR, frame.capturedAtMs, visualConf)
+                        acoConfidence = maxOf(acoConfidence, visualConf)
+                        if (visualConf < profile.minAcoConfidence) acoLowConfidence = true
+                    } else if (r.confidence in 0.01f..0.49f) {
+                        acoLowConfidence = true
                     }
                 }
             }
-            val tgt = row.mapNotNull { l -> OcrNumberParser.parseTargetValue(l.text)?.let { l to it } }
-                .filter { (l, _) -> l.bounds.left >= acoLabel.bounds.left }
-                .firstOrNull()
-            if (tgt != null) {
-                acoTarget = Evidence(tgt.second, EvidenceSource.OCR, frame.capturedAtMs, tgt.first.confidence)
+
+            val overlapsTargetField = targetPair != null && !resolvedSwitchBounds.isEmpty &&
+                resolvedSwitchBounds.overlaps(targetPair.first.bounds)
+            if (overlapsTargetField) {
+                resolvedSwitchBounds = RectBounds(0, 0, 0, 0)
+            }
+            if (!resolvedSwitchBounds.isEmpty && com.example.service.ControlId.TOGGLE_AUTO_CASH_OUT !in occluded) {
+                val switchConf = acoState?.confidence ?: acoLabel.confidence
+                acoSwitchTargetEv = Evidence(
+                    value = com.example.service.UiTarget(
+                        nodeId = "ocr_aco_switch",
+                        bounds = resolvedSwitchBounds,
+                        text = "Auto Cash Out",
+                        contentDescription = "OCR Auto Cash Out switch",
+                        viewId = "ocr_toggle_auto_cash_out",
+                        className = "OcrSwitch",
+                        isClickable = true,
+                        isEnabled = true,
+                        isVisible = true,
+                        isCheckable = true,
+                        isChecked = when (acoState?.value) {
+                            SwitchState.ON -> true
+                            SwitchState.OFF -> false
+                            else -> null
+                        }
+                    ),
+                    source = EvidenceSource.OCR,
+                    atMs = frame.capturedAtMs,
+                    confidence = switchConf
+                )
+            }
+
+            if (targetPair != null) {
+                val (tgtLine, tgtVal) = targetPair
+                if (tgtLine.confidence < profile.minAcoConfidence) {
+                    acoLowConfidence = true
+                }
+                acoConfidence = maxOf(acoConfidence, tgtLine.confidence)
+                if (tgtLine.confidence >= profile.minOcrConfidence) {
+                    acoTarget = Evidence(tgtVal, EvidenceSource.OCR, frame.capturedAtMs, tgtLine.confidence)
+                    acoTargetFieldEv = Evidence(
+                        value = com.example.service.UiTarget(
+                            nodeId = "ocr_aco_target_field",
+                            bounds = tgtLine.bounds,
+                            text = tgtLine.text.trim(),
+                            contentDescription = "OCR Auto Cash Out target field",
+                            viewId = "ocr_input_aco_value",
+                            className = "OcrEditText",
+                            isEditable = true,
+                            isClickable = true,
+                            isEnabled = true,
+                            isVisible = true
+                        ),
+                        source = EvidenceSource.OCR,
+                        atMs = frame.capturedAtMs,
+                        confidence = tgtLine.confidence
+                    )
+                }
             }
         }
 
@@ -160,7 +397,70 @@ object OcrScreenInterpreter {
             autoCashOutTarget = acoTarget,
             cashedOutMultiplier = cashed,
             payout = payout,
-            exitControls = detectedExitControls
+            exitControls = detectedExitControls,
+            betTabTarget = betTabTarget,
+            autoTabTarget = autoTabTarget,
+            activeTab = activeTabEv,
+            autoBetSwitchTarget = autoBetSwitchEv,
+            autoCashOutSwitchTarget = acoSwitchTargetEv,
+            autoCashOutTargetField = acoTargetFieldEv,
+            occludedControls = occluded,
+            autoCashOutConfidence = acoConfidence,
+            lowConfidenceAutoCashOut = acoLowConfidence
+        )
+    }
+
+    private fun isAutoCashOutLabel(text: String): Boolean {
+        val norm = text.lowercase().replace(Regex("[\\s_-]+"), "")
+        return (norm.contains("autocash") || norm.contains("cashoutat")) && !norm.contains("autobet")
+    }
+
+    private fun isAutoBetLabel(text: String): Boolean {
+        val norm = text.lowercase().replace(Regex("[\\s_-]+"), "")
+        return norm.contains("autobet") && !norm.contains("autocash")
+    }
+
+    private fun detectTabPair(lines: List<OcrLine>): Pair<OcrLine?, OcrLine?> {
+        val betTabs = lines.filter { it.text.trim().equals("bet", ignoreCase = true) }
+        val autoTabs = lines.filter { it.text.trim().equals("auto", ignoreCase = true) }
+        for (b in betTabs) {
+            val pairedAuto = autoTabs
+                .filter { a ->
+                    sameRow(a, b) &&
+                        a.bounds.left > b.bounds.left &&
+                        (a.bounds.left - b.bounds.right) <= maxOf(b.bounds.width * 3, 260)
+                }
+                .minByOrNull { it.bounds.left - b.bounds.right }
+            if (pairedAuto != null) {
+                return b to pairedAuto
+            }
+        }
+        return null to null
+    }
+
+    private fun computeSwitchBounds(
+        label: OcrLine,
+        rightRow: List<OcrLine>,
+        frameWidth: Int,
+        hardRightLimit: Int? = null
+    ): RectBounds {
+        val nextItemLeft = hardRightLimit
+            ?: rightRow.filter { it.bounds.left > label.bounds.right }.minOfOrNull { it.bounds.left }
+            ?: frameWidth
+        val maxSpan = maxOf(label.height * 8, 280)
+        val rawRight = if (nextItemLeft > label.bounds.right + 20) {
+            minOf(nextItemLeft - 4, label.bounds.right + maxSpan)
+        } else {
+            minOf(frameWidth, label.bounds.right + maxSpan)
+        }
+        val left = (label.bounds.right + 6).coerceAtMost(frameWidth - 1)
+        val right = rawRight.coerceAtMost(frameWidth)
+        if (right <= left + 10) return RectBounds(0, 0, 0, 0)
+        return RectBounds(
+            left = left,
+            top = (label.bounds.top - label.height * 3 / 4).coerceAtLeast(0),
+            right = right,
+            bottom = label.bounds.bottom + label.height * 3 / 4
         )
     }
 

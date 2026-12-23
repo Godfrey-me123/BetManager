@@ -688,4 +688,141 @@ class RecoveryProgressionTest {
         assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
         assertFalse(engine.hasActiveRecoveryFlow())
     }
+
+    // 12. Even if timedAutoCashOutEnabled=true, when gameAutoCashOutEnabled=true and switch is ON,
+    //     settlement recognizes Game ACO win (never hijacked as timed-cashout loss) and manual cashout hand rejects activation.
+    @Test
+    fun gameAutoCashOutDecoupledFromTimedCashOut_settlesWinAndDisablesCashOutHand() = runBlocking {
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.0,
+                timedAutoCashOutEnabled = true,
+                resetAfterWin = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        var handResultOk = true
+        var handResultMsg = ""
+        val done = java.util.concurrent.CountDownLatch(1)
+        engine.triggerManualHandCashOut { ok, msg ->
+            handResultOk = ok
+            handResultMsg = msg
+            done.countDown()
+        }
+        assertTrue(done.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("Manual cashout hand must be disabled when Game ACO is enabled", handResultOk)
+        assertTrue(handResultMsg.contains("Game Auto Cash Out", ignoreCase = true))
+
+        // Place bet (stake deducted 1000 -> 980)
+        placeSingleBetAndConfirm(1000L)
+        assertEquals(980.0, platform.balance!!, 0.01)
+
+        // Flight + Crash at 2.50x (>= 2.00x target), balance payout reflected -> 1020
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.50
+        platform.ribbonMultipliers = listOf(2.50, 1.50, 1.80, 2.30)
+        platform.balance = 1020.0
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        val auth = repository.getAuthoritativeProgression(20.0)
+        assertEquals(0, auth.consecutiveLosses)
+        assertEquals(20.0, auth.currentStake, 0.001)
+    }
+
+    // 13. Auto-bet must NOT fire when gameAutoCashOutEnabled=true and ACO switch is OFF (not READY).
+    @Test
+    fun autoBetBlockedWhenGameAutoCashOutEnabledAndSwitchOff() = runBlocking {
+        platform.autoCashOutState = SwitchState.OFF
+        platform.autoCashOutTarget = 1.10
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.0
+            )
+        )
+
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(1000L))
+
+        assertEquals("Auto bet must wait until Game ACO is verified READY", 0, platform.betButtonClickedCount)
+    }
+
+    // 14. Loss recovery doubles stake, preserves across exit/reopen, and resets to base on win with Game ACO active.
+    @Test
+    fun gameAutoCashOutLossRecoveryPersistsAcrossExitAndResetsOnWin() = runBlocking {
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.0,
+                timedAutoCashOutEnabled = false,
+                resetAfterWin = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        // Round 1: Bet 20 -> Lose at 1.40x
+        placeSingleBetAndConfirm(1000L)
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.40
+        platform.ribbonMultipliers = listOf(1.40, 1.50, 1.80, 2.30)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+
+        val authAfterLoss = repository.getAuthoritativeProgression(20.0)
+        assertEquals(1, authAfterLoss.consecutiveLosses)
+        assertEquals(40.0, authAfterLoss.currentStake, 0.001)
+
+        // Exit game -> recovery state preserved
+        platform.gameWindowVisible = false
+        platform.screenType = PlatformScreenType.GAME_LOBBY
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        assertEquals(40.0, engine.state.value.currentStake, 0.001)
+
+        // Reopen game -> place recovery bet 40 and win at 2.60x -> resets to 20.0
+        platform.gameWindowVisible = true
+        platform.screenType = PlatformScreenType.GAME_ACTIVE
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.currentFieldText = "40.00"
+        engine.handleScreenEvent(platform.buildMap(5000L))
+
+        placeSingleBetAndConfirm(6000L)
+        val balBeforePayout = platform.balance!!
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(7000L))
+
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.60
+        platform.ribbonMultipliers = listOf(2.60, 1.40, 1.50, 1.80)
+        platform.balance = balBeforePayout + 80.0
+        engine.handleScreenEvent(platform.buildMap(8000L))
+
+        val authAfterWin = repository.getAuthoritativeProgression(20.0)
+        assertEquals(0, authAfterWin.consecutiveLosses)
+        assertEquals(20.0, authAfterWin.currentStake, 0.001)
+    }
 }
+

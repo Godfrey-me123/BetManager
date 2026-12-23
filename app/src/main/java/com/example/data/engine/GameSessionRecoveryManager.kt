@@ -23,6 +23,22 @@ data class RecoveryEvaluation(
     val logCategory: LogCategory = LogCategory.DETECTION
 )
 
+sealed class RecoveryActionPlan {
+    data object None : RecoveryActionPlan()
+    data class LaunchAppOrUrl(
+        val packageName: String,
+        val fullUrl: String?,
+        val reason: String
+    ) : RecoveryActionPlan()
+    data class TapTarget(
+        val target: UiTarget,
+        val description: String
+    ) : RecoveryActionPlan()
+    data class NavigateBack(
+        val reason: String
+    ) : RecoveryActionPlan()
+}
+
 /**
  * Coordinates automatic recovery of the previously selected game when an active betting
  * session loses the game screen while remaining inside the same betting platform.
@@ -194,12 +210,13 @@ class GameSessionRecoveryManager {
             }
 
             val leftMsg = "Left game screen - ${saved.gameTitle}"
+            val preserveAttemptState = saved.recoveryState.isInRecoveryFlow
             val updated = saved.copy(
                 recoveryState = GameRecoveryState.GAME_MISSING,
                 recoveryStatusMessage = leftMsg,
-                recoveryAttemptCount = 0,
-                urlFailureCount = 0,
-                lastRecoveryAttemptMs = 0L,
+                recoveryAttemptCount = if (preserveAttemptState) saved.recoveryAttemptCount else 0,
+                urlFailureCount = if (preserveAttemptState) saved.urlFailureCount else 0,
+                lastRecoveryAttemptMs = if (preserveAttemptState) saved.lastRecoveryAttemptMs else 0L,
                 gameMissingSinceMs = missingSince,
                 missingScanCount = scans,
                 updatedAtMs = eventTimeMs
@@ -301,12 +318,13 @@ class GameSessionRecoveryManager {
             screenType == PlatformScreenType.LOGIN_SCREEN -> "Waiting for login"
             else -> "Left game screen - ${saved.gameTitle}"
         }
+        val preserveAttemptState = saved.recoveryState.isInRecoveryFlow
         val missingSnapshot = saved.copy(
             recoveryState = GameRecoveryState.GAME_MISSING,
             recoveryStatusMessage = statusMsg,
-            recoveryAttemptCount = 0,
-            urlFailureCount = 0,
-            lastRecoveryAttemptMs = 0L,
+            recoveryAttemptCount = if (preserveAttemptState) saved.recoveryAttemptCount else 0,
+            urlFailureCount = if (preserveAttemptState) saved.urlFailureCount else 0,
+            lastRecoveryAttemptMs = if (preserveAttemptState) saved.lastRecoveryAttemptMs else 0L,
             gameMissingSinceMs = missingSince,
             missingScanCount = scans,
             updatedAtMs = eventTimeMs
@@ -324,6 +342,126 @@ class GameSessionRecoveryManager {
                 null
             }
         )
+    }
+
+    fun planReconnectionAction(
+        saved: GameSessionSnapshot,
+        map: ScreenMap,
+        ownAppPackageName: String?,
+        eventTimeMs: Long
+    ): RecoveryActionPlan {
+        if (!saved.sessionActive || saved.intentionallyStopped || !saved.hasIdentifiedGameAndPlatform) {
+            return RecoveryActionPlan.None
+        }
+        if (map.hasImeWindow) return RecoveryActionPlan.None
+
+        val wrongGameActive = isWrongGameActive(saved, map)
+        if (map.gameWindowFound && !wrongGameActive && isSameBettingPlatform(saved, map)) {
+            return RecoveryActionPlan.None
+        }
+
+        val isOwnApp = !ownAppPackageName.isNullOrBlank() &&
+            map.packageName.equals(ownAppPackageName, ignoreCase = true)
+        if (isOwnApp) {
+            // Do not hijack the user while they are inside BetManager UI
+            return RecoveryActionPlan.None
+        }
+
+        val exitedToLauncher = AccessibilityController.isLauncherPackage(map.packageName)
+        val samePlatform = !exitedToLauncher && isSameBettingPlatform(saved, map)
+        val screenType = classifyEffectiveScreen(map, wrongGameActive)
+        if (samePlatform && screenType == PlatformScreenType.LOGIN_SCREEN) {
+            return RecoveryActionPlan.None
+        }
+
+        val isHardError = isHardErrorScreen(map)
+        val maxAttempts = if (isHardError) MAX_RECOVERY_ATTEMPTS else MAX_TRANSIENT_RECOVERY_ATTEMPTS
+        if (saved.recoveryAttemptCount >= maxAttempts) {
+            return RecoveryActionPlan.None
+        }
+
+        val missingElapsedMs = if (saved.gameMissingSinceMs > 0L) {
+            (eventTimeMs - saved.gameMissingSinceMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val isLoadingOnly = samePlatform &&
+            screenType == PlatformScreenType.LOADING_OR_ERROR &&
+            !isHardError &&
+            missingElapsedMs < LOADING_GRACE_MS
+        if (isLoadingOnly) {
+            return RecoveryActionPlan.None
+        }
+
+        val cooldownMs = cooldownMsForAttempt(saved.recoveryAttemptCount, isHardError)
+        if (saved.lastRecoveryAttemptMs > 0L && (eventTimeMs - saved.lastRecoveryAttemptMs) < cooldownMs) {
+            return RecoveryActionPlan.None
+        }
+
+        if (!samePlatform) {
+            val urlForLaunch = saved.fullGameUrl?.takeIf {
+                saved.isBrowserPlatform && isValidGameUrlForSession(it, saved)
+            }
+            return if (saved.platformPackage.isNotBlank()) {
+                RecoveryActionPlan.LaunchAppOrUrl(
+                    packageName = saved.platformPackage,
+                    fullUrl = urlForLaunch,
+                    reason = if (exitedToLauncher) {
+                        "Returned to launcher — reopening ${saved.gameTitle}"
+                    } else {
+                        "Left platform (${map.packageName}) — reopening ${saved.gameTitle}"
+                    }
+                )
+            } else {
+                RecoveryActionPlan.None
+            }
+        }
+
+        // Same betting platform in foreground
+        findMatchingGameTarget(saved, map.clickableTargets, map)?.let { gameTarget ->
+            return RecoveryActionPlan.TapTarget(
+                target = gameTarget,
+                description = "Selecting ${saved.gameTitle} (${gameTarget.primaryText().ifBlank { "game card" }})"
+            )
+        }
+
+        if (wrongGameActive || screenType == PlatformScreenType.OTHER_PLATFORM_PAGE) {
+            findLobbyNavigationTarget(map.clickableTargets, map)?.let { lobbyTarget ->
+                return RecoveryActionPlan.TapTarget(
+                    target = lobbyTarget,
+                    description = "Returning to lobby (${lobbyTarget.primaryText()})"
+                )
+            }
+            return RecoveryActionPlan.NavigateBack(
+                reason = if (wrongGameActive) {
+                    "Wrong game (${map.gameName}) active — navigating back toward ${saved.gameTitle}"
+                } else {
+                    "Off game page — navigating back toward ${saved.gameTitle}"
+                }
+            )
+        }
+
+        if (screenType == PlatformScreenType.PLATFORM_HOME || screenType == PlatformScreenType.GAME_LOBBY) {
+            findLobbyNavigationTarget(map.clickableTargets, map)?.let { navTarget ->
+                return RecoveryActionPlan.TapTarget(
+                    target = navTarget,
+                    description = "Navigating lobby (${navTarget.primaryText()})"
+                )
+            }
+        }
+
+        val urlForLaunch = saved.fullGameUrl?.takeIf {
+            saved.isBrowserPlatform && isValidGameUrlForSession(it, saved)
+        }
+        if (urlForLaunch != null) {
+            return RecoveryActionPlan.LaunchAppOrUrl(
+                packageName = saved.platformPackage,
+                fullUrl = urlForLaunch,
+                reason = "Reloading ${saved.gameTitle} URL"
+            )
+        }
+
+        return RecoveryActionPlan.None
     }
 
     fun isSameBettingPlatform(saved: GameSessionSnapshot, map: ScreenMap): Boolean {

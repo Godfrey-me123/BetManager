@@ -142,18 +142,28 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         scheduler = ScanScheduler(
             platform,
             ocrEnricher = { map ->
+                val excludedNow = overlayManager?.excludedBounds().orEmpty()
+                val mapWithOverlay = if (excludedNow.isNotEmpty()) {
+                    map.copy(excludedOverlayBounds = (map.excludedOverlayBounds + excludedNow).distinct())
+                } else {
+                    map
+                }
                 if (ocrReader.isSupported &&
-                    !AccessibilityController.isIgnoredSystemPackage(map.packageName, packageName) &&
-                    ocrReader.needsOcr(map)
+                    !AccessibilityController.isIgnoredSystemPackage(mapWithOverlay.packageName, packageName) &&
+                    ocrReader.needsOcr(mapWithOverlay)
                 ) {
                     val frame = ocrReader.capture()
                     try {
-                        ocrEnricher.enrich(map, frame)
+                        ocrEnricher.enrich(
+                            map = mapWithOverlay,
+                            frame = frame,
+                            calibratedRois = repository.getAllNormalizedRois()
+                        )
                     } finally {
                         frame?.onDispose?.invoke()
                     }
                 } else {
-                    map
+                    mapWithOverlay
                 }
             }
         )
@@ -161,6 +171,30 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val strategyNotifManager = StrategyNotificationManager(applicationContext, repository)
         engine.attachPatternAlertManager(alertManager)
         engine.attachStrategyNotificationManager(strategyNotifManager)
+        engine.overlayBoundsProvider = { overlayManager?.excludedBounds().orEmpty() }
+        engine.currentOrientationProvider = { resources.configuration.orientation }
+        engine.appLauncher = { targetPkg, url ->
+            runCatching {
+                val urlValid = !url.isNullOrBlank() &&
+                    (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+                val urlIntent = if (urlValid) {
+                    Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                        if (targetPkg.isNotBlank()) setPackage(targetPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                } else null
+                val launchIntent = urlIntent?.takeIf { packageManager.resolveActivity(it, 0) != null }
+                    ?: packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    }
+                if (launchIntent != null) {
+                    startActivity(launchIntent)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
         engine.attachAccessibility(driver, scheduler)
         recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onServiceConnected", "exited=$exited")
 
@@ -316,6 +350,8 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 }
             }
         )
+        overlayManager?.isKeyboardVisibleProvider = { driver.hasImeWindow() }
+        engine.overlayController = overlayManager?.asInteractionController()
 
         stateObserverJob?.cancel()
         stateObserverJob = serviceScope.launch {
@@ -393,11 +429,22 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             isContinuousRecoveryActive = ui.isContinuousRecoveryActive,
                             continuousRecoveryStrategyName = ui.continuousRecoveryStrategyName,
                             cashOutHandState = ui.cashOutHandState,
+                            cashOutHandStatusText = ui.cashOutHandStatusText,
                             cashOutTargetDetected = ui.cashOutTargetDetected,
                             cashOutTargetSummary = ui.cashOutTargetSummary,
                             timedAutoCashOutEnabled = ui.timedAutoCashOutEnabled,
                             timedAutoCashOutSeconds = ui.timedAutoCashOutSeconds,
-                            gameExitAlarmEnabled = p.gameExitAlarmEnabled
+                            gameAutoCashOutEnabled = d.config.gameAutoCashOutEnabled,
+                            gameAutoCashOutState = ui.gameAutoCashOutState,
+                            gameAutoCashOutStatus = ui.gameAutoCashOutStatus,
+                            gameAutoCashOutRequestedTarget = ui.gameAutoCashOutRequestedTarget ?: d.config.gameAutoCashOutTarget.takeIf { d.config.gameAutoCashOutEnabled },
+                            gameAutoCashOutVerifiedTarget = ui.gameAutoCashOutVerifiedTarget ?: ui.gameAutoCashOutTarget,
+                            gameAutoCashOutSource = ui.gameAutoCashOutSource,
+                            gameAutoCashOutMessage = ui.gameAutoCashOutMessage,
+                            gameAutoCashOutWarning = ui.gameAutoCashOutWarning,
+                            gameExitAlarmEnabled = p.gameExitAlarmEnabled,
+                            recoveryState = ui.recoveryState,
+                            serviceConnected = ui.serviceConnected
                         )
                     )
                     if (!exited && (ui.recoveryState.isInRecoveryFlow || ui.recoveryStatusMessage == "Game recovered")) {

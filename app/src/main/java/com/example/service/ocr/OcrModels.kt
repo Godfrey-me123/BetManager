@@ -55,10 +55,19 @@ data class OcrReading(
     val autoCashOutTarget: Evidence<Double>? = null,
     val cashedOutMultiplier: Evidence<Double>? = null,
     val payout: Evidence<Double>? = null,
-    val exitControls: List<com.example.service.UiTarget> = emptyList()
+    val exitControls: List<com.example.service.UiTarget> = emptyList(),
+    val betTabTarget: Evidence<com.example.service.UiTarget>? = null,
+    val autoTabTarget: Evidence<com.example.service.UiTarget>? = null,
+    val activeTab: Evidence<com.example.service.ActiveTabState>? = null,
+    val autoBetSwitchTarget: Evidence<com.example.service.UiTarget>? = null,
+    val autoCashOutSwitchTarget: Evidence<com.example.service.UiTarget>? = null,
+    val autoCashOutTargetField: Evidence<com.example.service.UiTarget>? = null,
+    val occludedControls: Set<com.example.service.ControlId> = emptySet(),
+    val autoCashOutConfidence: Float = 0f,
+    val lowConfidenceAutoCashOut: Boolean = false
 ) {
     val isEmpty: Boolean
-        get() = gameRegion == null && exitControls.isEmpty()
+        get() = gameRegion == null && exitControls.isEmpty() && occludedControls.isEmpty()
 }
 
 /** Compact record attached to a ScreenMap so the engine/logs can see what came from OCR. */

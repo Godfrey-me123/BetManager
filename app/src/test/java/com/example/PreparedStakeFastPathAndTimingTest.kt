@@ -396,6 +396,8 @@ class PreparedStakeFastPathAndTimingTest {
                 gameAutoCashOutTarget = 2.0
             )
         )
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
         platform.currentFieldText = "5.00"
         val preEditDone = CountDownLatch(1)
         platform.onAfterSetText = { if (it == "20.00") preEditDone.countDown() }
@@ -601,9 +603,9 @@ class PreparedStakeFastPathAndTimingTest {
         assertTrue(platform.recordedOps.contains("CLICK_BET:20.00"))
     }
 
-    // Scenario 6: Previous round has an older pending settlement operation -> does not block pre-edit or new valid signal.
+    // Scenario 6: Previous round has an unresolved pending settlement -> blocks new bets until resolved, then allows fast-path bet.
     @Test
-    fun scenario6_previousRoundPendingOperation_doesNotBlockNewValidSignal() = runBlocking {
+    fun scenario6_previousRoundPendingSettlement_blocksNewBetUntilSettled() = runBlocking {
         startClean(
             StrategyConfig(
                 baseStake = 20.0,
@@ -618,7 +620,7 @@ class PreparedStakeFastPathAndTimingTest {
         assertEquals(1, platform.betClickCount.get())
 
         // Round 1 enters IN_FLIGHT then transitions to Round 2 BETTING_OPEN without a crash number / balance delta
-        // so Round 1 remains in pendingSettlementBets (unverified outcome, roundEpochId < current).
+        // so Round 1 remains unresolved in pendingSettlementBets.
         platform.phase = GamePhase.IN_FLIGHT
         engine.handleScreenEvent(platform.buildMap(1500L))
 
@@ -626,16 +628,29 @@ class PreparedStakeFastPathAndTimingTest {
         platform.balance = 1000.0
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(4000L))
+        assertEquals(
+            "Unresolved pending settlement must block placing another bet in Round 2",
+            1,
+            platform.betClickCount.get()
+        )
+        assertTrue(engine.pendingSettlementCount() >= 1)
 
-        // Wait briefly if Round 2 already bet, or advance to Round 3 with pre-edit in between;
-        // check specifically that a non-current-round pending record does not block a brand-new round:
+        // Now resolve the pending bet via confirmed win (balance jumps 1000 -> 1040 + crash event),
+        // then verify pre-edit + fast-path execution proceeds cleanly in Round 3.
+        platform.balance = 1040.0
+        platform.ribbonMultipliers = listOf(2.15, 1.80, 2.30)
+        platform.lastCrashMultiplier = 2.15
+        platform.phase = GamePhase.CRASHED
+        engine.handleScreenEvent(platform.buildMap(4500L))
+        assertEquals(0, engine.pendingSettlementCount())
+
         platform.betAcceptedByGame = false
         platform.phase = GamePhase.IN_FLIGHT
         platform.currentFieldText = "5.00"
         val round3PreEditDone = CountDownLatch(1)
         platform.onAfterSetText = { if (it == "20.00") round3PreEditDone.countDown() }
         engine.handleScreenEvent(platform.buildMap(5000L))
-        assertTrue("Older round pending bet must not block pre-edit in newer round", round3PreEditDone.await(2, TimeUnit.SECONDS))
+        assertTrue("Pre-edit should proceed once prior bet is settled", round3PreEditDone.await(2, TimeUnit.SECONDS))
         awaitPreEditVerified(20.0)
 
         val clicksBeforeRound3 = platform.betClickCount.get()
@@ -644,7 +659,7 @@ class PreparedStakeFastPathAndTimingTest {
         engine.handleScreenEvent(platform.buildMap(6000L))
 
         assertEquals(
-            "New valid signal must execute even when an older round had a pending operation",
+            "New valid signal must execute once prior pending settlement is resolved",
             clicksBeforeRound3 + 1,
             platform.betClickCount.get()
         )

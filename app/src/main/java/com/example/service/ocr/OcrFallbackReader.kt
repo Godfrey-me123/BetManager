@@ -73,9 +73,14 @@ class OcrFallbackReader(
                     (map.ribbonMultipliers.isEmpty() && map.lastCrashMultiplier == null)
             com.example.service.GamePhase.UNKNOWN -> true
         }
-        return map.balance == null ||
-            map.autoCashOutState == SwitchState.UNREADABLE ||
+        val missingAutoCashOutControls = map.autoCashOutState == SwitchState.UNREADABLE ||
             (map.autoCashOutState == SwitchState.ON && map.autoCashOutTarget == null) ||
+            map.autoCashOutSwitchTarget == null ||
+            map.autoCashOutTargetField == null ||
+            map.autoTabButton == null ||
+            map.activeTab == com.example.service.ActiveTabState.UNKNOWN
+        return map.balance == null ||
+            missingAutoCashOutControls ||
             missingPhaseMultiplier
     }
 

@@ -107,7 +107,17 @@ data class FieldEntryResult(
     val readBackText: String = "",
     val readBackValue: Double? = null,
     val errorReason: String? = null,
-    val usedTouchTap: Boolean = false
+    val usedTouchTap: Boolean = false,
+    val diagnosticCode: String? = null
+)
+
+data class SwitchToggleResult(
+    val success: Boolean,
+    val verifiedState: SwitchState,
+    val tappedCount: Int = 0,
+    val uncertain: Boolean = false,
+    val errorReason: String? = null,
+    val diagnosticCode: String? = null
 )
 
 data class StakeSyncResult(
@@ -179,6 +189,8 @@ interface DriverPlatform {
     fun hasImeWindow(): Boolean
     fun performNodeClick(nodeId: String): Boolean
     fun performFocus(nodeId: String): Boolean = false
+    fun performClearFocus(nodeId: String): Boolean = false
+    fun performImeEnter(nodeId: String): Boolean = false
     fun performSetText(nodeId: String, text: String): Boolean
     suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long = 75L): Boolean
     suspend fun dispatchTapGestureDetailed(x: Float, y: Float, durationMs: Long = 75L): GestureDispatchStatus =
@@ -292,7 +304,11 @@ class AndroidAccessibilityPlatform(
                     bounds = RectBounds.fromAndroidRect(rect),
                     text = node.text?.toString().orEmpty(),
                     contentDescription = node.contentDescription?.toString().orEmpty(),
-                    hintText = node.hintText?.toString().orEmpty(),
+                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        node.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    },
                     viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
                     className = node.className?.toString().orEmpty(),
                     isEditable = node.isEditable,
@@ -337,7 +353,11 @@ class AndroidAccessibilityPlatform(
                     bounds = RectBounds.fromAndroidRect(rect),
                     text = n.text?.toString().orEmpty(),
                     contentDescription = n.contentDescription?.toString().orEmpty(),
-                    hintText = n.hintText?.toString().orEmpty(),
+                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        n.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    },
                     viewId = n.viewIdResourceName?.substringAfter(":id/").orEmpty(),
                     className = n.className?.toString().orEmpty(),
                     isEditable = n.isEditable,
@@ -381,7 +401,11 @@ class AndroidAccessibilityPlatform(
                 bounds = RectBounds.fromAndroidRect(rect),
                 text = focused.text?.toString().orEmpty(),
                 contentDescription = focused.contentDescription?.toString().orEmpty(),
-                hintText = focused.hintText?.toString().orEmpty(),
+                hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    focused.hintText?.toString().orEmpty()
+                } else {
+                    ""
+                },
                 viewId = focused.viewIdResourceName?.substringAfter(":id/").orEmpty(),
                 className = focused.className?.toString().orEmpty(),
                 isEditable = focused.isEditable,
@@ -425,7 +449,11 @@ class AndroidAccessibilityPlatform(
             bounds = rectBounds,
             text = node.text?.toString().orEmpty(),
             contentDescription = node.contentDescription?.toString().orEmpty(),
-            hintText = node.hintText?.toString().orEmpty(),
+            hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                node.hintText?.toString().orEmpty()
+            } else {
+                ""
+            },
             viewId = viewId,
             className = node.className?.toString().orEmpty(),
             isEditable = node.isEditable,
@@ -476,6 +504,19 @@ class AndroidAccessibilityPlatform(
         val node = nodeRegistry[nodeId] ?: return false
         node.refresh()
         return node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    }
+
+    override fun performClearFocus(nodeId: String): Boolean {
+        val node = nodeRegistry[nodeId] ?: return false
+        node.refresh()
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
+    }
+
+    override fun performImeEnter(nodeId: String): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return false
+        val node = nodeRegistry[nodeId] ?: return false
+        node.refresh()
+        return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
     }
 
     override fun performSetText(nodeId: String, text: String): Boolean {
@@ -856,7 +897,8 @@ class AutoTouchDriver(
                     target.nodeId == screen.cashOutButton?.nodeId ||
                     target.nodeId == screen.stakeField?.nodeId ||
                     target.nodeId == screen.autoCashOutSwitchTarget?.nodeId ||
-                    target.nodeId == screen.autoCashOutTargetField?.nodeId
+                    target.nodeId == screen.autoCashOutTargetField?.nodeId ||
+                    target.nodeId == screen.autoTabButton?.nodeId
                 )) ||
                 target.viewId.startsWith("calibrated")
             )
@@ -971,6 +1013,37 @@ class AutoTouchDriver(
             ClickResult(ClickOutcome.CLICKED_NODE, "Dismissed IME via GLOBAL_ACTION_BACK")
         } else {
             ClickResult(ClickOutcome.FAILED, "GLOBAL_ACTION_BACK returned false")
+        }
+    }
+
+    /** Audited global back navigation used solely by GameSessionRecoveryManager reconnection. */
+    fun performRecoveryBack(sourceFunction: String = "AutoTouchDriver.performRecoveryBack"): ClickResult {
+        val screen = resolveCurrentScreen(allowFallbackScan = false)
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.RECOVERY_NAV_TAP,
+            decision = TouchAuditDecision.ACCEPTED,
+            reason = "Navigate back during automatic game reconnection",
+            target = null,
+            tapX = null,
+            tapY = null,
+            screen = screen
+        )
+        val ok = platform.performGlobalBack()
+        recordAuditEvent(
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.RECOVERY_NAV_TAP,
+            decision = if (ok) TouchAuditDecision.DISPATCHED else TouchAuditDecision.FAILED,
+            reason = if (ok) "Recovery GLOBAL_ACTION_BACK dispatched" else "Recovery GLOBAL_ACTION_BACK failed",
+            target = null,
+            tapX = null,
+            tapY = null,
+            screen = screen
+        )
+        return if (ok) {
+            ClickResult(ClickOutcome.CLICKED_NODE, "Recovery GLOBAL_ACTION_BACK dispatched")
+        } else {
+            ClickResult(ClickOutcome.FAILED, "Recovery GLOBAL_ACTION_BACK returned false")
         }
     }
 
@@ -1957,6 +2030,43 @@ class AutoTouchDriver(
         )
     }
 
+    suspend fun scanPanel(preferredBetPanelBounds: RectBounds? = null): ScreenMap =
+        withContext(Dispatchers.Default) {
+            platform.scanScreenWithPanel(preferredBetPanelBounds)
+        }
+
+    suspend fun selectAutoTab(
+        autoTabButton: UiTarget?,
+        preferredBetPanelBounds: RectBounds? = null,
+        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null,
+        sourceFunction: String = "AutoTouchDriver.selectAutoTab"
+    ): ScreenMap? {
+        if (autoTabButton == null || !autoTabButton.isVisible || !autoTabButton.isEnabled) return null
+        val label = autoTabButton.primaryText().trim().lowercase()
+        // Never accidentally tap the shared BET / CANCEL / CASHOUT button.
+        if (label.contains("cash") || label.contains("cancel") || (label.contains("bet") && !label.contains("auto"))) {
+            return null
+        }
+        val scanFn: suspend (RectBounds?) -> ScreenMap = scanWithPanel ?: { bounds ->
+            platform.scanScreenWithPanel(bounds)
+        }
+        val clickRes = clickTarget(
+            target = autoTabButton,
+            allowDebounceSkip = false,
+            debounceGroup = "auto_tab",
+            sourceFunction = sourceFunction,
+            actionType = TouchActionType.AUTO_CASHOUT_CONTROL
+        )
+        if (!clickRes.isProceedable) return null
+        delay(220L)
+        var fresh = scanFn(preferredBetPanelBounds)
+        if (fresh.autoCashOutState == SwitchState.UNREADABLE) {
+            delay(240L)
+            fresh = scanFn(preferredBetPanelBounds)
+        }
+        return fresh
+    }
+
     suspend fun setVerifiedAutoCashOutTarget(
         fieldBounds: RectBounds,
         initialTarget: UiTarget,
@@ -1964,48 +2074,499 @@ class AutoTouchDriver(
         formattedText: String,
         preferredBetPanelBounds: RectBounds? = null,
         scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null,
-        sourceFunction: String = "AutoTouchDriver.setVerifiedAutoCashOutTarget"
+        sourceFunction: String = "AutoTouchDriver.setVerifiedAutoCashOutTarget",
+        initialScan: ScreenMap? = null,
+        onDiagnosticLog: suspend (com.example.data.model.LogCategory, String, String) -> Unit = { _, _, _ -> }
     ): FieldEntryResult {
+        if (!expectedValue.isFinite() || expectedValue < 1.01) {
+            return FieldEntryResult(
+                success = false,
+                readBackText = initialTarget.primaryText(),
+                readBackValue = null,
+                errorReason = "Invalid target multiplier: $expectedValue (must be finite and >= 1.01)"
+            )
+        }
+        if (!initialTarget.isVisible || !initialTarget.isEnabled) {
+            return FieldEntryResult(
+                success = false,
+                readBackText = initialTarget.primaryText(),
+                readBackValue = null,
+                errorReason = "Auto Cash Out target field is not visible or enabled"
+            )
+        }
         val scanFn: suspend (RectBounds?) -> ScreenMap = scanWithPanel ?: { bounds ->
             platform.scanScreenWithPanel(bounds)
         }
-        val lastShownText = initialTarget.primaryText()
+        val canonicalText = formattedText.trim().ifBlank {
+            String.format(java.util.Locale.US, "%.2f", expectedValue)
+        }
+        val compactWholeText = if (expectedValue % 1.0 == 0.0 && canonicalText.contains('.')) {
+            expectedValue.toLong().toString()
+        } else {
+            null
+        }
+        val reqLabel = "${String.format(java.util.Locale.US, "%.2f", expectedValue)}x"
+
+        fun readNumeric(scan: ScreenMap): Pair<Double?, String> {
+            val fieldText = scan.autoCashOutTargetField?.primaryText().orEmpty()
+            val direct = scan.autoCashOutTarget?.takeIf { it.isFinite() && it >= 1.01 }
+            val parsed = direct
+                ?: com.example.service.ocr.OcrNumberParser.parseTargetValue(fieldText)
+                ?: AccessibilityController.parseNumericValue(fieldText)?.takeIf { it.isFinite() && it >= 1.01 }
+            val display = if (fieldText.isNotBlank()) fieldText else parsed?.let {
+                String.format(java.util.Locale.US, "%.2f", it)
+            } ?: "unreadable"
+            return parsed to display
+        }
+
+        // Reuse provided fresh scan so we do not immediately collide with OCR's 200ms capture throttle.
+        val baselineScan = initialScan ?: scanFn(preferredBetPanelBounds)
+        val (initialVal, initialText) = readNumeric(baselineScan)
+        if (initialVal != null && abs(initialVal - expectedValue) <= 0.01) {
+            return FieldEntryResult(true, initialText, initialVal, usedTouchTap = false)
+        }
+
+        var lastShownText = initialText.ifBlank { initialTarget.primaryText() }
+        var lastReadValue: Double? = initialVal
+        var activeTarget = baselineScan.autoCashOutTargetField ?: initialTarget
+        var setTextSucceeded = false
+        var focusUnavailableForOcr = false
+        var backDispatchedThisEdit = false
+        var latestScan = baselineScan
+
         for (attempt in 1..2) {
+            if (!activeTarget.isVisible || !activeTarget.isEnabled) {
+                return FieldEntryResult(
+                    success = false,
+                    readBackText = lastShownText,
+                    readBackValue = lastReadValue,
+                    errorReason = "Auto Cash Out target field became unavailable"
+                )
+            }
+            // Refuse to tap if the resolved target overlaps the stake field, bet button, or ACO switch.
+            val forbiddenBounds = listOfNotNull(
+                latestScan.stakeField?.bounds,
+                latestScan.betButton?.bounds,
+                latestScan.cancelButton?.bounds,
+                latestScan.autoCashOutSwitchTarget?.bounds
+            ).filter { !it.isEmpty }
+            if (forbiddenBounds.any { it.overlaps(activeTarget.bounds) }) {
+                return FieldEntryResult(
+                    success = false,
+                    readBackText = lastShownText,
+                    readBackValue = lastReadValue,
+                    errorReason = "Auto Cash Out target bounds overlap a protected control; refusing to tap"
+                )
+            }
+
+            // If OCR text includes a trailing 'x'/'×', tap left of center so we focus digits instead of a clear '×' icon.
+            val rawLbl = activeTarget.primaryText().trim()
+            val hasTrailingClear = rawLbl.endsWith("×") || rawLbl.endsWith("x", ignoreCase = true)
+            val focusTarget = if (activeTarget.nodeId.startsWith("ocr_") && hasTrailingClear && activeTarget.bounds.width >= 60) {
+                val safeRight = activeTarget.bounds.left + (activeTarget.bounds.width * 0.65f).toInt()
+                activeTarget.copy(
+                    bounds = RectBounds(
+                        activeTarget.bounds.left,
+                        activeTarget.bounds.top,
+                        safeRight.coerceAtLeast(activeTarget.bounds.left + 8),
+                        activeTarget.bounds.bottom
+                    )
+                )
+            } else {
+                activeTarget
+            }
+
             val clickRes = clickTarget(
-                target = initialTarget,
+                target = focusTarget,
                 allowDebounceSkip = false,
                 debounceGroup = "field",
                 sourceFunction = sourceFunction,
                 actionType = TouchActionType.AUTO_CASHOUT_CONTROL
             )
             if (!clickRes.isProceedable) {
-                return FieldEntryResult(false, lastShownText, null, clickRes.reason)
+                return FieldEntryResult(false, lastShownText, lastReadValue, clickRes.reason)
             }
+
+            // Give WebView/Chrome time to move input focus onto the tapped multiplier <input>.
             delay(100L)
-            if (initialTarget.nodeId.isNotBlank()) {
-                platform.performSetText(initialTarget.nodeId, formattedText)
-            }
-            delay(130L)
-            var fresh = scanFn(preferredBetPanelBounds)
-            if (fresh.autoCashOutTarget == null && scanWithPanel != null) {
+            var focused = platform.findFocusedInput()
+            if (focused == null) {
                 delay(120L)
-                fresh = scanFn(preferredBetPanelBounds)
+                focused = platform.findFocusedInput()
             }
-            val currentVal = fresh.autoCashOutTarget
-            if (currentVal != null && abs(currentVal - expectedValue) <= 0.05) {
-                return FieldEntryResult(true, formattedText, currentVal)
+
+            // Ensure any discovered focused node is NOT the stake field.
+            val stakeBounds = latestScan.stakeField?.bounds
+            val focusedIsStake = focused != null && stakeBounds != null && !stakeBounds.isEmpty &&
+                focused.bounds.overlaps(stakeBounds) && !focused.bounds.overlaps(activeTarget.bounds)
+            if (focusedIsStake) {
+                onDiagnosticLog(
+                    com.example.data.model.LogCategory.ERROR,
+                    "ACO_TARGET_WRONG_FOCUS",
+                    "Focused node overlaps stake field (${focused?.bounds}); refusing to edit"
+                )
+                focused = null
+            }
+
+            val isOcrNode = activeTarget.nodeId.startsWith("ocr_")
+            val targetNodeId: String? = when {
+                focused != null && focused.isEditable && focused.nodeId.isNotBlank() -> {
+                    onDiagnosticLog(
+                        com.example.data.model.LogCategory.STAKE,
+                        "ACO_TARGET_FOCUSED_NODE",
+                        "attempt=$attempt id=${focused.nodeId} bounds=${focused.bounds} text='${focused.primaryText()}'"
+                    )
+                    focused.nodeId
+                }
+                activeTarget.nodeId.isNotBlank() -> activeTarget.nodeId
+                else -> null
+            }
+
+            val textToWrite = if (attempt == 2 && compactWholeText != null) compactWholeText else canonicalText
+            var attemptWriteOk = false
+
+            if (targetNodeId != null) {
+                platform.performSetText(targetNodeId, "")
+                delay(45L)
+                var ok = platform.performSetText(targetNodeId, textToWrite)
+                if (!ok && focused != null && !isOcrNode && activeTarget.nodeId.isNotBlank() && activeTarget.nodeId != targetNodeId) {
+                    platform.performSetText(activeTarget.nodeId, "")
+                    delay(40L)
+                    ok = platform.performSetText(activeTarget.nodeId, textToWrite)
+                }
+                if (!ok && compactWholeText != null && textToWrite != compactWholeText) {
+                    delay(40L)
+                    ok = platform.performSetText(targetNodeId, compactWholeText)
+                }
+                if (!ok) {
+                    delay(120L)
+                    val refreshedFocused = platform.findFocusedInput()
+                    val safeRefreshed = refreshedFocused?.takeIf { f ->
+                        f.isEditable && f.nodeId.isNotBlank() &&
+                            (stakeBounds == null || stakeBounds.isEmpty || !f.bounds.overlaps(stakeBounds) || f.bounds.overlaps(activeTarget.bounds))
+                    }
+                    if (safeRefreshed != null && safeRefreshed.nodeId != targetNodeId) {
+                        platform.performSetText(safeRefreshed.nodeId, "")
+                        delay(40L)
+                        ok = platform.performSetText(safeRefreshed.nodeId, textToWrite)
+                        if (ok) {
+                            setTextSucceeded = true
+                            attemptWriteOk = true
+                            delay(40L)
+                            platform.performImeEnter(safeRefreshed.nodeId)
+                            platform.performClearFocus(safeRefreshed.nodeId)
+                        }
+                    }
+                } else {
+                    setTextSucceeded = true
+                    attemptWriteOk = true
+                    delay(40L)
+                    platform.performImeEnter(targetNodeId)
+                    platform.performClearFocus(targetNodeId)
+                }
+                if (!attemptWriteOk) {
+                    if (isOcrNode && (focused == null || targetNodeId.startsWith("ocr_"))) {
+                        focusUnavailableForOcr = true
+                    }
+                    onDiagnosticLog(
+                        com.example.data.model.LogCategory.ERROR,
+                        "ACO_TARGET_SET_TEXT_FAILED",
+                        "attempt=$attempt targetNodeId=$targetNodeId text='$textToWrite'"
+                    )
+                }
+            } else {
+                focusUnavailableForOcr = true
+                onDiagnosticLog(
+                    com.example.data.model.LogCategory.ERROR,
+                    "ACO_TARGET_NO_FOCUSABLE_NODE",
+                    "attempt=$attempt ocrNode=${activeTarget.nodeId} bounds=${activeTarget.bounds} imeOpen=${platform.hasImeWindow()}"
+                )
+            }
+
+            // Dismiss keyboard AT MOST ONCE per edit if it stayed open after committing.
+            if (!backDispatchedThisEdit && platform.hasImeWindow() && (attemptWriteOk || focusUnavailableForOcr)) {
+                delay(120L)
+                if (platform.hasImeWindow()) {
+                    backDispatchedThisEdit = true
+                    platform.performGlobalBack()
+                }
+            }
+
+            // Wait >= 240ms (> OcrFallbackReader.minIntervalMs = 200ms) so the verification scan is genuinely fresh.
+            delay(240L)
+            var fresh = scanFn(preferredBetPanelBounds)
+            var (currentVal, currentText) = readNumeric(fresh)
+            if (currentVal == null) {
+                delay(240L)
+                fresh = scanFn(preferredBetPanelBounds)
+                val retryRead = readNumeric(fresh)
+                currentVal = retryRead.first
+                currentText = retryRead.second
+            }
+            latestScan = fresh
+            lastReadValue = currentVal
+            if (currentText.isNotBlank()) lastShownText = currentText
+            if (currentVal != null && abs(currentVal - expectedValue) <= 0.01) {
+                return FieldEntryResult(true, currentText, currentVal, usedTouchTap = true)
+            }
+            fresh.autoCashOutTargetField?.let { activeTarget = it }
+            // Do not keep blindly re-tapping an OCR field when Accessibility never exposed a focusable input node.
+            if (focusUnavailableForOcr && !attemptWriteOk) {
+                break
             }
         }
-        val freshScan = scanFn(preferredBetPanelBounds)
-        val readVal = freshScan.autoCashOutTarget
-        val success = readVal != null && abs(readVal - expectedValue) <= 0.05
+
+        val freshScan = latestScan
+        val (readVal, readText) = lastReadValue to lastShownText
+        val success = readVal != null && abs(readVal - expectedValue) <= 0.01
+        val errReason = when {
+            success -> null
+            focusUnavailableForOcr && !setTextSucceeded ->
+                "Game input did not expose an editable field after tap (read=$readText). Please set $reqLabel manually in the game."
+            readVal != null -> "Requested: $reqLabel. Detected: ${String.format(java.util.Locale.US, "%.2f", readVal)}x."
+            !setTextSucceeded -> "Could not edit Auto Cash Out target field (read=$readText, source=${freshScan.autoCashOutTargetSource})"
+            else -> "Auto Cash Out target unverified after edit (read=$readText, source=${freshScan.autoCashOutTargetSource})"
+        }
         return FieldEntryResult(
             success = success,
-            readBackText = readVal?.toString() ?: "unreadable",
+            readBackText = readText,
             readBackValue = readVal,
-            errorReason = if (!success) "Auto cashout target unverified (read=${readVal ?: "null"}, source=${freshScan.autoCashOutTargetSource})" else null
+            errorReason = errReason,
+            usedTouchTap = true
         )
     }
+
+    suspend fun setVerifiedAutoCashOutStateDetailed(
+        switchTarget: UiTarget?,
+        desiredState: SwitchState,
+        preferredBetPanelBounds: RectBounds? = null,
+        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null,
+        sourceFunction: String = "AutoTouchDriver.setVerifiedAutoCashOutState",
+        initialScan: ScreenMap? = null,
+        onDiagnosticLog: suspend (com.example.data.model.LogCategory, String, String) -> Unit = { _, _, _ -> }
+    ): SwitchToggleResult {
+        if (switchTarget == null) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = SwitchState.UNREADABLE,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Auto Cash Out switch control not detected",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+            )
+        }
+        // Hard guard: NEVER tap the Auto Bet switch by mistake.
+        val targetIdentity = "${switchTarget.text} ${switchTarget.contentDescription} ${switchTarget.viewId} ${switchTarget.nodeId}"
+            .lowercase()
+            .replace(Regex("[\\s_-]+"), "")
+        if (targetIdentity.contains("autobet") && !targetIdentity.contains("autocash")) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = SwitchState.UNREADABLE,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Refused tap: matched Auto Bet switch instead of Auto Cash Out switch",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+            )
+        }
+        if (desiredState == SwitchState.UNREADABLE) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = SwitchState.UNREADABLE,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Invalid desired switch state",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name
+            )
+        }
+        if (!switchTarget.isVisible || !switchTarget.isEnabled) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = SwitchState.UNREADABLE,
+                tappedCount = 0,
+                uncertain = false,
+                errorReason = "Auto Cash Out switch is not visible or enabled",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+            )
+        }
+        val scanFn: suspend (RectBounds?) -> ScreenMap = scanWithPanel ?: { bounds ->
+            platform.scanScreenWithPanel(bounds)
+        }
+        // Use freshly supplied scan when its switch state is already readable so we do NOT
+        // trigger an immediate back-to-back scan inside OcrFallbackReader's 200ms throttle window.
+        var currentScan = if (initialScan != null && initialScan.autoCashOutState != SwitchState.UNREADABLE) {
+            initialScan
+        } else {
+            scanFn(preferredBetPanelBounds)
+        }
+        var currentState = currentScan.autoCashOutState
+        if (currentState == desiredState) {
+            if (currentState == SwitchState.ON) {
+                onDiagnosticLog(
+                    com.example.data.model.LogCategory.STAKE,
+                    "ACO_SWITCH_ON_VERIFIED",
+                    "bounds=${switchTarget.bounds} tap=none before=${currentState.name} after=${currentState.name}"
+                )
+            }
+            return SwitchToggleResult(true, currentState, tappedCount = 0)
+        }
+        // Never blindly tap when current state is uncertain (could invert a working switch).
+        if (currentState == SwitchState.UNREADABLE) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = SwitchState.UNREADABLE,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Auto Cash Out switch state is unreadable — refusing blind toggle",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name
+            )
+        }
+
+        var taps = 0
+        var activeTarget = currentScan.autoCashOutSwitchTarget ?: switchTarget
+        // Re-check candidate against Auto Bet and multiplier-field overlap guards.
+        val refreshedId = "${activeTarget.text} ${activeTarget.contentDescription} ${activeTarget.viewId} ${activeTarget.nodeId}"
+            .lowercase()
+            .replace(Regex("[\\s_-]+"), "")
+        if (refreshedId.contains("autobet") && !refreshedId.contains("autocash")) {
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = currentState,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Refused tap: refreshed target resolved to Auto Bet switch",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+            )
+        }
+        val targetFieldBounds = currentScan.autoCashOutTargetField?.bounds
+        if (targetFieldBounds != null && !targetFieldBounds.isEmpty && activeTarget.bounds.overlaps(targetFieldBounds)) {
+            onDiagnosticLog(
+                com.example.data.model.LogCategory.ERROR,
+                "ACO_SWITCH_TAP_MISSED",
+                "reason=bounds_overlap_target_field switchBounds=${activeTarget.bounds} fieldBounds=$targetFieldBounds before=${currentState.name} after=${currentState.name}"
+            )
+            return SwitchToggleResult(
+                success = false,
+                verifiedState = currentState,
+                tappedCount = 0,
+                uncertain = true,
+                errorReason = "Refused tap: switch bounds overlap multiplier target field",
+                diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+            )
+        }
+
+        for (attempt in 1..2) {
+            val beforeState = currentState
+            val tapX = activeTarget.bounds.centerX.toInt()
+            val tapY = activeTarget.bounds.centerY.toInt()
+            val tapBounds = activeTarget.bounds
+            val clickRes = clickTarget(
+                target = activeTarget,
+                allowDebounceSkip = false,
+                debounceGroup = "switch",
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.AUTO_CASHOUT_CONTROL
+            )
+            if (!clickRes.isProceedable) {
+                onDiagnosticLog(
+                    com.example.data.model.LogCategory.ERROR,
+                    "ACO_SWITCH_TAP_MISSED",
+                    "attempt=$attempt bounds=$tapBounds tap=($tapX,$tapY) before=${beforeState.name} after=${currentState.name} reason=${clickRes.reason}"
+                )
+                return SwitchToggleResult(
+                    success = false,
+                    verifiedState = currentState,
+                    tappedCount = taps,
+                    uncertain = false,
+                    errorReason = clickRes.reason,
+                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_TAP_FAILED.name
+                )
+            }
+            taps++
+            onDiagnosticLog(
+                com.example.data.model.LogCategory.STAKE,
+                "ACO_SWITCH_TAP_DISPATCHED",
+                "attempt=$attempt bounds=$tapBounds tap=($tapX,$tapY) before=${beforeState.name} desired=${desiredState.name} method=${clickRes.outcome.name}"
+            )
+            // Allow game toggle animation to settle before capturing fresh verification frame.
+            delay(280L)
+            var verifyScan = scanFn(preferredBetPanelBounds)
+            if (verifyScan.autoCashOutState == SwitchState.UNREADABLE) {
+                delay(240L)
+                verifyScan = scanFn(preferredBetPanelBounds)
+            }
+            currentState = verifyScan.autoCashOutState
+            if (currentState == desiredState) {
+                if (desiredState == SwitchState.ON) {
+                    onDiagnosticLog(
+                        com.example.data.model.LogCategory.STAKE,
+                        "ACO_SWITCH_ON_VERIFIED",
+                        "attempt=$attempt bounds=$tapBounds tap=($tapX,$tapY) before=${beforeState.name} after=${currentState.name}"
+                    )
+                }
+                return SwitchToggleResult(true, currentState, tappedCount = taps)
+            }
+            // Stop immediately if post-tap state is uncertain; never double-tap blindly.
+            if (currentState == SwitchState.UNREADABLE) {
+                onDiagnosticLog(
+                    com.example.data.model.LogCategory.ERROR,
+                    "ACO_SWITCH_TAP_MISSED",
+                    "attempt=$attempt bounds=$tapBounds tap=($tapX,$tapY) before=${beforeState.name} after=UNREADABLE"
+                )
+                return SwitchToggleResult(
+                    success = false,
+                    verifiedState = SwitchState.UNREADABLE,
+                    tappedCount = taps,
+                    uncertain = true,
+                    errorReason = "Switch state became unreadable after tap — stopping to avoid reversing state",
+                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_VERIFY_FAILED.name
+                )
+            }
+            val nextTarget = verifyScan.autoCashOutSwitchTarget
+            val shifted = nextTarget != null &&
+                (kotlin.math.abs(nextTarget.bounds.centerX - tapBounds.centerX) > 6f ||
+                    kotlin.math.abs(nextTarget.bounds.centerY - tapBounds.centerY) > 6f)
+            onDiagnosticLog(
+                com.example.data.model.LogCategory.ERROR,
+                if (shifted) "ACO_SWITCH_TAP_MISSED" else "ACO_SWITCH_STILL_OFF",
+                "attempt=$attempt bounds=$tapBounds nextBounds=${nextTarget?.bounds} tap=($tapX,$tapY) before=${beforeState.name} after=${currentState.name}"
+            )
+            // Only retry once when fresh detection explicitly confirms the opposite state.
+            activeTarget = nextTarget ?: activeTarget
+            currentScan = verifyScan
+        }
+
+        return SwitchToggleResult(
+            success = currentState == desiredState,
+            verifiedState = currentState,
+            tappedCount = taps,
+            uncertain = currentState == SwitchState.UNREADABLE,
+            errorReason = if (currentState != desiredState) {
+                "Auto Cash Out switch stayed $currentState after $taps tap(s)"
+            } else {
+                null
+            },
+            diagnosticCode = if (currentState != desiredState) {
+                AutoCashOutDiagnosticCode.ACO_SWITCH_VERIFY_FAILED.name
+            } else {
+                null
+            }
+        )
+    }
+
+    suspend fun setVerifiedAutoCashOutState(
+        switchTarget: UiTarget?,
+        desiredState: SwitchState,
+        preferredBetPanelBounds: RectBounds? = null,
+        scanWithPanel: (suspend (RectBounds?) -> ScreenMap)? = null,
+        sourceFunction: String = "AutoTouchDriver.setVerifiedAutoCashOutState"
+    ): Boolean = setVerifiedAutoCashOutStateDetailed(
+        switchTarget = switchTarget,
+        desiredState = desiredState,
+        preferredBetPanelBounds = preferredBetPanelBounds,
+        scanWithPanel = scanWithPanel,
+        sourceFunction = sourceFunction
+    ).success
 
     data class LayoutSettleResult(
         val scan: ScreenMap?,

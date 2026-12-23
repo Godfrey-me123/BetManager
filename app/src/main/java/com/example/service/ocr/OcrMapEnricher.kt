@@ -25,10 +25,15 @@ class OcrMapEnricher(
 
     fun reset() { prev = null; prevAtMs = 0L }
 
-    fun enrich(map: ScreenMap, frame: OcrFrame?, nowMs: Long = frame?.capturedAtMs ?: map.timestampMs): ScreenMap {
+    fun enrich(
+        map: ScreenMap,
+        frame: OcrFrame?,
+        nowMs: Long = frame?.capturedAtMs ?: map.timestampMs,
+        calibratedRois: Map<com.example.service.ControlId, com.example.service.NormalizedRoi> = emptyMap()
+    ): ScreenMap {
         if (frame == null || nowMs - frame.capturedAtMs > maxFrameAgeMs || nowMs < frame.capturedAtMs - 50L) return map
         val hint = listOfNotNull(map.siteUrl, map.platformHost, map.fullUrl, map.packageName).joinToString(" ")
-        val cur = OcrScreenInterpreter.interpret(frame, OcrPlatformProfile.forHint(hint))
+        val cur = OcrScreenInterpreter.interpret(frame, OcrPlatformProfile.forHint(hint), calibratedRois)
         val before = prev
         val repeated = before != null && (frame.capturedAtMs - prevAtMs) in 0..repeatWindowMs
         prev = cur
@@ -38,6 +43,13 @@ class OcrMapEnricher(
         val conflicts = mutableListOf<String>()
         if (m.viewportBounds == null && frame.width > 0 && frame.height > 0) {
             m = m.copy(viewportBounds = com.example.service.RectBounds(0, 0, frame.width, frame.height))
+        }
+        if (frame.excludedRegions.isNotEmpty()) {
+            m = m.copy(excludedOverlayBounds = (m.excludedOverlayBounds + frame.excludedRegions).distinct())
+        }
+        if (cur.occludedControls.isNotEmpty()) {
+            m = m.copy(occludedControls = m.occludedControls + cur.occludedControls)
+            used += "occludedControls"
         }
         if (cur.exitControls.isNotEmpty()) {
             val protectedGameBounds = listOfNotNull(
@@ -63,6 +75,47 @@ class OcrMapEnricher(
         }
         if (cur.gameRegion == null) {
             return if (used.isEmpty()) m else m.copy(ocrEvidence = OcrEvidenceSummary(frame.capturedAtMs, used, conflicts))
+        }
+
+        // Flag empty Accessibility tree when Accessibility found no inner game controls yet OCR sees the game.
+        val a11yHadNoInnerControls = m.betButton == null &&
+            m.cancelButton == null &&
+            m.cashOutButton == null &&
+            m.stakeField == null &&
+            m.autoTabButton == null &&
+            m.autoCashOutSwitchTarget == null &&
+            m.autoCashOutTargetField == null
+        if (a11yHadNoInnerControls) {
+            m = m.copy(treeEmpty = true)
+            used += "treeEmpty"
+        }
+
+        // Tab & control bounds from OCR (single high-confidence frame ok for UI awareness & tab navigation)
+        if (m.betTabButton == null && cur.betTabTarget != null) {
+            m = m.copy(betTabButton = cur.betTabTarget.value); used += "betTab"
+        }
+        if (m.autoTabButton == null && cur.autoTabTarget != null) {
+            m = m.copy(autoTabButton = cur.autoTabTarget.value); used += "autoTab"
+        }
+        if (m.activeTab == com.example.service.ActiveTabState.UNKNOWN && cur.activeTab != null) {
+            m = m.copy(activeTab = cur.activeTab.value); used += "activeTab"
+        }
+        if (m.autoBetSwitchTarget == null && cur.autoBetSwitchTarget != null) {
+            m = m.copy(autoBetSwitchTarget = cur.autoBetSwitchTarget.value); used += "autoBetSwitch"
+        }
+        if (m.autoCashOutSwitchTarget == null && cur.autoCashOutSwitchTarget != null) {
+            m = m.copy(autoCashOutSwitchTarget = cur.autoCashOutSwitchTarget.value); used += "autoCashOutSwitch"
+        }
+        if (m.autoCashOutTargetField == null && cur.autoCashOutTargetField != null) {
+            m = m.copy(autoCashOutTargetField = cur.autoCashOutTargetField.value); used += "autoCashOutTargetField"
+        }
+        if (cur.autoCashOutConfidence > 0f) {
+            m = m.copy(
+                autoCashOutConfidence = cur.autoCashOutConfidence,
+                lowConfidenceAutoCashOut = cur.lowConfidenceAutoCashOut
+            )
+        } else if (cur.lowConfidenceAutoCashOut) {
+            m = m.copy(lowConfidenceAutoCashOut = true)
         }
 
         fun <T> same(a: Evidence<T>?, b: Evidence<T>?, eq: (T, T) -> Boolean) =

@@ -61,7 +61,7 @@ class BetManagerRepository(
     private val _gameExitAlarmFlow = MutableStateFlow(prefs.getBoolean(KEY_GAME_EXIT_ALARM, true))
     val gameExitAlarmFlow: StateFlow<Boolean> = _gameExitAlarmFlow.asStateFlow()
 
-    val configFlow: Flow<StrategyConfig> = dao.observeConfig().map { it ?: StrategyConfig() }
+    val configFlow: Flow<StrategyConfig> = dao.observeConfig().map { (it ?: StrategyConfig()).copy(resetAfterWin = true) }
     val rulesFlow: Flow<List<StrategyRule>> = dao.observeRules()
     val recentRoundsFlow: Flow<List<RoundRecord>> = dao.observeRecentRounds()
     val lastFiveBetResultsFlow: Flow<List<RoundRecord>> = dao.observeLastFiveBetResults()
@@ -97,10 +97,10 @@ class BetManagerRepository(
         BetManagerDatabase.seedDefaultsIfNeeded(dao)
     }
 
-    suspend fun getConfig(): StrategyConfig = dao.getConfig() ?: StrategyConfig()
+    suspend fun getConfig(): StrategyConfig = (dao.getConfig() ?: StrategyConfig()).copy(resetAfterWin = true)
 
     suspend fun saveConfig(config: StrategyConfig) {
-        dao.upsertConfig(config.normalized())
+        dao.upsertConfig(config.normalized().copy(resetAfterWin = true))
     }
 
     suspend fun getRules(): List<StrategyRule> = dao.getRules()
@@ -499,6 +499,52 @@ class BetManagerRepository(
         return if (b.isEmpty) null else b
     }
 
+    fun saveNormalizedRoi(controlId: com.example.service.ControlId, roi: com.example.service.NormalizedRoi) {
+        if (!roi.isValid()) return
+        val encoded = "${roi.x},${roi.y},${roi.width},${roi.height},${roi.referenceAspectRatio},${roi.orientation}"
+        prefs.edit().putString("$KEY_ROI_PREFIX${controlId.key}", encoded).apply()
+    }
+
+    fun getNormalizedRoi(controlId: com.example.service.ControlId): com.example.service.NormalizedRoi? {
+        val raw = prefs.getString("$KEY_ROI_PREFIX${controlId.key}", null) ?: return null
+        val parts = raw.split(',')
+        if (parts.size < 4) return null
+        val x = parts[0].toFloatOrNull() ?: return null
+        val y = parts[1].toFloatOrNull() ?: return null
+        val w = parts[2].toFloatOrNull() ?: return null
+        val h = parts[3].toFloatOrNull() ?: return null
+        val aspect = parts.getOrNull(4)?.toFloatOrNull() ?: 0f
+        val orient = parts.getOrNull(5)?.toIntOrNull() ?: 0
+        val roi = com.example.service.NormalizedRoi(x, y, w, h, aspect, orient)
+        return roi.takeIf { it.isValid() }
+    }
+
+    fun getAllNormalizedRois(): Map<com.example.service.ControlId, com.example.service.NormalizedRoi> {
+        val out = linkedMapOf<com.example.service.ControlId, com.example.service.NormalizedRoi>()
+        for (cid in com.example.service.ControlId.entries) {
+            getNormalizedRoi(cid)?.let { out[cid] = it }
+        }
+        return out
+    }
+
+    fun clearNormalizedRoi(controlId: com.example.service.ControlId) {
+        prefs.edit().remove("$KEY_ROI_PREFIX${controlId.key}").apply()
+    }
+
+    fun clearAllNormalizedRois() {
+        val editor = prefs.edit()
+        for (cid in com.example.service.ControlId.entries) {
+            editor.remove("$KEY_ROI_PREFIX${cid.key}")
+        }
+        editor.apply()
+    }
+
+    fun isAutoTabSwitchEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_TAB_SWITCH_ENABLED, true)
+
+    fun setAutoTabSwitchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_TAB_SWITCH_ENABLED, enabled).apply()
+    }
+
     fun isHandAutoBetEnabled(): Boolean = prefs.getBoolean(KEY_HAND_AUTO_BET, false)
 
     fun setHandAutoBetEnabled(enabled: Boolean) {
@@ -675,5 +721,7 @@ class BetManagerRepository(
         private const val KEY_BALANCE_VERIFIED_CURRENT_SESSION = "balance_verified_current_session"
         private const val KEY_STOPPED_INVALID_BALANCE_OR_STAKE = "stopped_invalid_balance_or_stake"
         private const val KEY_STOPPED_INVALID_BALANCE_REASON = "stopped_invalid_balance_reason"
+        private const val KEY_ROI_PREFIX = "calibrated_norm_roi_"
+        private const val KEY_AUTO_TAB_SWITCH_ENABLED = "auto_tab_switch_enabled"
     }
 }

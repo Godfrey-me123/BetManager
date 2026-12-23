@@ -152,7 +152,11 @@ object AccessibilityController {
                     bounds = RectBounds.fromAndroidRect(rect),
                     text = node.text?.toString().orEmpty(),
                     contentDescription = node.contentDescription?.toString().orEmpty(),
-                    hintText = node.hintText?.toString().orEmpty(),
+                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        node.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    },
                     viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
                     className = node.className?.toString().orEmpty(),
                     isEditable = node.isEditable,
@@ -224,7 +228,7 @@ object AccessibilityController {
             if (visibleNodes.any { isStakeStepperMinus(it.target) }) 1 else 0
         )
 
-        // Isolate the vertical band for the chosen Bet panel when multiple Bet panels exist
+        // Isolate the horizontal and vertical band for the chosen Bet panel when multiple Bet panels exist
         val aboveBetBottom = betButtons
             .filter { selectedBetButton != null && it.target.bounds.bottom <= selectedBetButton.target.bounds.top }
             .maxOfOrNull { it.target.bounds.bottom }
@@ -243,8 +247,40 @@ object AccessibilityController {
             Int.MAX_VALUE
         }
 
+        val leftOfBetRight = betButtons
+            .filter {
+                selectedBetButton != null &&
+                    it.id != selectedBetButton.id &&
+                    it.target.bounds.verticalOverlap(selectedBetButton.target.bounds) > 0 &&
+                    it.target.bounds.right <= selectedBetButton.target.bounds.left
+            }
+            .maxOfOrNull { it.target.bounds.right }
+        val rightOfBetLeft = betButtons
+            .filter {
+                selectedBetButton != null &&
+                    it.id != selectedBetButton.id &&
+                    it.target.bounds.verticalOverlap(selectedBetButton.target.bounds) > 0 &&
+                    it.target.bounds.left >= selectedBetButton.target.bounds.right
+            }
+            .minOfOrNull { it.target.bounds.left }
+
+        val panelMinX = if (selectedBetButton != null && leftOfBetRight != null) {
+            leftOfBetRight + 1
+        } else {
+            Int.MIN_VALUE
+        }
+        val panelMaxX = if (selectedBetButton != null && rightOfBetLeft != null) {
+            minOf(
+                selectedBetButton.target.bounds.right + 24,
+                (selectedBetButton.target.bounds.right + rightOfBetLeft) / 2
+            )
+        } else {
+            Int.MAX_VALUE
+        }
+
         val panelNodes = visibleNodes.filter {
-            it.target.bounds.top in panelMinY until panelMaxY
+            it.target.bounds.top in panelMinY until panelMaxY &&
+                it.target.bounds.centerX.toInt() in panelMinX..panelMaxX
         }
 
         val cancelButtons = findCancelActionButtons(panelNodes, visibleNodes)
@@ -276,8 +312,19 @@ object AccessibilityController {
         } else {
             null
         }
-        val autoTabButton = panelNodes.firstOrNull { isTabButton(it.target, "auto", panelNodes) }?.target
-        val betTabButton = panelNodes.firstOrNull { isTabButton(it.target, "bet", panelNodes) }?.target
+        val nodeByIdForTabs = visibleNodes.associateBy { it.id }
+        val rawAutoTab = panelNodes.firstOrNull { isTabButton(it.target, "auto", panelNodes, it.parentId) }
+        val autoTabButton = rawAutoTab?.let { node ->
+            val parent = node.parentId?.let { nodeByIdForTabs[it] }
+            if (!node.target.isClickable && parent != null && parent.target.isClickable &&
+                parent.target.bounds.height in 24..180
+            ) {
+                parent.target.copy(text = parent.target.text.ifBlank { node.target.primaryText() })
+            } else {
+                node.target
+            }
+        }
+        val betTabButton = panelNodes.firstOrNull { isTabButton(it.target, "bet", panelNodes, it.parentId) }?.target
 
         val minusStepper = panelNodes.firstOrNull { isStakeStepperMinus(it.target) }?.target
         val plusStepper = panelNodes.firstOrNull { isStakeStepperPlus(it.target) }?.target
@@ -916,18 +963,20 @@ object AccessibilityController {
     private fun isTabButton(
         target: UiTarget,
         label: String,
-        allNodes: List<ScannedNode> = emptyList()
+        allNodes: List<ScannedNode> = emptyList(),
+        parentId: String? = null
     ): Boolean {
         val txt = target.primaryText().trim().lowercase()
         val id = target.viewId.lowercase()
         if (txt != label) return false
         if (id.contains("tab")) return true
-        // Only treat small "bet"/"auto" labels as tabs when an "auto" / "bet" tab neighbor sits on the same row
+        // Only treat small "bet"/"auto" labels as tabs when an "auto" / "bet" tab neighbor sits on the same row/parent
         val peerLabel = if (label == "bet") "auto" else "bet"
         return allNodes.any { other ->
             other.target.nodeId != target.nodeId &&
                 other.target.primaryText().trim().lowercase() == peerLabel &&
-                abs(other.target.bounds.centerY - target.bounds.centerY) <= 40f
+                ((parentId != null && other.parentId == parentId) ||
+                    abs(other.target.bounds.centerY - target.bounds.centerY) <= 80f)
         }
     }
 
@@ -1578,11 +1627,13 @@ object AccessibilityController {
         stageFloorY: Int
     ): AutoCashOutAndOutcome {
         val autoCashLabel = panelNodes.firstOrNull { node ->
-            val txt = node.target.primaryText().lowercase().replace("-", " ")
+            val t = node.target.text.lowercase().replace("-", " ").replace("_", " ")
+            val d = node.target.contentDescription.lowercase().replace("-", " ").replace("_", " ")
             val id = node.target.viewId.lowercase()
-            (txt.contains("auto cash") || txt.contains("autocash") ||
-                id.contains("auto_cash") || id.contains("autocash")) &&
-                !txt.contains("auto bet")
+            val combined = "$t $d"
+            (combined.contains("auto cash") || combined.contains("autocash") ||
+                id.contains("auto_cash") || id.contains("autocash") || id.contains("cashout_switch")) &&
+                !combined.contains("auto bet") && !combined.contains("autobet")
         }
 
         var autoState = SwitchState.UNREADABLE
@@ -1604,7 +1655,7 @@ object AccessibilityController {
                         !n.target.primaryText().lowercase().contains("auto bet")
                 }
             }
-            autoSwitchTarget = switchNode?.target ?: autoCashLabel.target
+            autoSwitchTarget = switchNode?.target
             if (switchNode?.target?.isChecked != null) {
                 autoState = if (switchNode.target.isChecked) SwitchState.ON else SwitchState.OFF
             } else {
@@ -1626,9 +1677,14 @@ object AccessibilityController {
                 val idLower = t.viewId.lowercase()
                 t.nodeId != stakeField?.nodeId &&
                     t.nodeId != autoCashLabel.id &&
+                    t.nodeId != switchNode?.id &&
+                    t.nodeId != autoSwitchTarget?.nodeId &&
+                    !t.isCheckable &&
                     !lower.contains("auto") &&
                     !lower.contains("cancel") &&
                     !lower.contains("bet") &&
+                    !lower.contains("cash out") &&
+                    !lower.contains("cashout") &&
                     lower != "-" && lower != "+" && lower != "−" &&
                     (t.isEditable || idLower.contains("cashout") || idLower.contains("target") ||
                         ANY_MULTIPLIER_REGEX.containsMatchIn(lower) ||
@@ -1639,7 +1695,7 @@ object AccessibilityController {
             autoTarget = targetCandidate?.let {
                 com.example.service.ocr.OcrNumberParser.parseTargetValue(it.target.primaryText())
                     ?: parseNumericValue(it.target.primaryText())
-            }?.takeIf { it >= 1.01 }
+            }?.takeIf { it.isFinite() && it >= 1.01 }
         }
 
         val bannerPool = visibleNodes.filter { node ->

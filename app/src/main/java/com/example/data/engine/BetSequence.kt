@@ -261,13 +261,24 @@ class BetSequence(
         }
         val verifiedAutoCashOutTarget = scan.autoCashOutTarget ?: preparedAutoCashOutTarget
         val latestScanForIme = scan
-        if (config.gameAutoCashOutEnabled && verifiedAutoCashOutState != com.example.service.SwitchState.ON) {
-            val why = if (verifiedAutoCashOutState == com.example.service.SwitchState.OFF) "is OFF" else "unreadable from game screen"
-            onLog(
-                LogCategory.STAKE,
-                "Game Auto Cash Out $why (continuing without in-window reconfiguration)",
-                "state=${verifiedAutoCashOutState.name}, target=$verifiedAutoCashOutTarget"
+        if (config.gameAutoCashOutEnabled) {
+            val targetMatches = AutoCashOutEnforcer.targetsMatch(
+                verifiedAutoCashOutTarget,
+                config.gameAutoCashOutTarget
             )
+            if (verifiedAutoCashOutState != com.example.service.SwitchState.ON || !targetMatches) {
+                val why = when {
+                    verifiedAutoCashOutState == com.example.service.SwitchState.OFF -> "switch is OFF"
+                    verifiedAutoCashOutState != com.example.service.SwitchState.ON -> "switch state unreadable"
+                    else -> "target mismatch ($verifiedAutoCashOutTarget != ${AutoCashOutEnforcer.formatTarget(config.gameAutoCashOutTarget)})"
+                }
+                return abort(
+                    stake,
+                    "Aborted: Game Auto Cash Out $why",
+                    LogCategory.SKIP,
+                    timings = currentTimings()
+                )
+            }
         }
 
         // 4. Mandatory fresh stake synchronization sequence before Bet tap:
